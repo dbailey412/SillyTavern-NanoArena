@@ -10,8 +10,14 @@ import {
   selectNanoGptModel,
   syncOpenAiModelList,
 } from './src/curator-sync.js';
+import { createDirectorNoteStore } from './src/director-note.js';
+import { cleanupLegacyGuidedGenerations } from './src/legacy-cleanup.js';
+import { createReviseSheetController } from './src/revise-ui.js';
 import { createSettingsUiController } from './src/settings-panel.js';
 import { getExtensionSettings, saveExtensionSettings } from './src/settings.js';
+import { createSteeringBarController } from './src/steering-bar.js';
+import { commitArenaStitchedResult } from './src/stitch-engine.js';
+import { createStitchSheetController } from './src/stitch-ui.js';
 
 const state = {
   initialized: false,
@@ -25,12 +31,17 @@ const state = {
   fetchedAt: 0,
   isSyncingSelect: false,
   activeArenaRun: null,
+  lastLegacyCleanupResult: null,
 };
 
 let toolbarCtrl = null;
 let modalCtrl = null;
 let drawerCtrl = null;
 let settingsUiCtrl = null;
+let directorNoteStore = null;
+let steeringBarCtrl = null;
+let stitchSheetCtrl = null;
+let reviseSheetCtrl = null;
 
 function getState() {
   return state;
@@ -82,6 +93,7 @@ function syncSelectAndGuard({ rebuildSelect = true, runGuard = true } = {}) {
 
   toolbarCtrl?.render();
   settingsUiCtrl?.render();
+  steeringBarCtrl?.render();
   if (modalCtrl?.isOpen()) {
     modalCtrl.render();
   }
@@ -149,7 +161,7 @@ function handleSelectModelFromUi(modelId) {
   syncSelectAndGuard({ rebuildSelect: true, runGuard: true });
 }
 
-async function handleLaunchArena(customModels = null) {
+async function handleLaunchArena(customModels = null, options = {}) {
   const lineup =
     Array.isArray(customModels) && customModels.length >= 2
       ? customModels
@@ -169,16 +181,46 @@ async function handleLaunchArena(customModels = null) {
       context: state.context,
       openaiMod: state.openaiMod,
       doc: globalThis.document,
+      consumeDirectorNote: () => directorNoteStore?.consume() || '',
+      skipUserSubmit: Boolean(options?.skipUserSubmit),
       onUpdate(updated) {
         drawerCtrl?.updateRun(updated);
       },
     });
     state.activeArenaRun = runState;
     drawerCtrl?.openRun(runState);
+    steeringBarCtrl?.closeSubrows();
     return { runState, completionPromise };
   } catch (err) {
     drawerCtrl?.showToast(`Arena error: ${err?.message || err}`);
     return null;
+  }
+}
+
+async function handleRemoveLegacyGuidedGenerations(force = false) {
+  try {
+    const res = await cleanupLegacyGuidedGenerations({
+      context: state.context,
+      settings: state.settings,
+      doc: globalThis.document,
+      force,
+      onToast(msg) {
+        drawerCtrl?.showToast(msg);
+      },
+    });
+    state.lastLegacyCleanupResult = res;
+    settingsUiCtrl?.render();
+    if (force && !res.found && res.message) {
+      drawerCtrl?.showToast(res.message);
+    }
+    return res;
+  } catch (err) {
+    const fallback = { skipped: false, found: false, deleted: false, error: err?.message || String(err) };
+    state.lastLegacyCleanupResult = fallback;
+    if (force) {
+      drawerCtrl?.showToast(`Legacy cleanup error: ${fallback.error}`);
+    }
+    return fallback;
   }
 }
 
@@ -191,7 +233,6 @@ function bindHostListeners() {
     selectEl.addEventListener('change', () => {
       handleModelSelectionChange(selectEl.value);
     });
-    // Also listen via jQuery for Select2 selection events
     if (typeof globalThis.jQuery === 'function') {
       try {
         globalThis.jQuery(selectEl).on('select2:select', () => {
@@ -215,7 +256,7 @@ function bindHostListeners() {
     });
   }
 
-  // Listen to SillyTavern lifecycle / profile switch events
+  // Listen to SillyTavern lifecycle / profile switch / chat events
   const eventSource = state.context?.eventSource;
   const eventTypes = state.context?.eventTypes || {};
   if (eventSource && typeof eventSource.on === 'function') {
@@ -230,6 +271,20 @@ function bindHostListeners() {
     for (const evt of new Set(syncEvents)) {
       eventSource.on(evt, () => {
         syncSelectAndGuard({ rebuildSelect: true, runGuard: true });
+      });
+    }
+
+    const chatUiEvents = [
+      eventTypes.MESSAGE_RECEIVED,
+      eventTypes.MESSAGE_SWIPED,
+      eventTypes.USER_MESSAGE_RENDERED,
+      eventTypes.CHAT_CHANGED,
+      'chat_id_changed',
+    ].filter(Boolean);
+
+    for (const evt of new Set(chatUiEvents)) {
+      eventSource.on(evt, () => {
+        steeringBarCtrl?.render();
       });
     }
   }
@@ -254,6 +309,13 @@ export async function initNanoArena() {
     console.warn('[NanoArena] Could not import /scripts/openai.js:', err?.message || err);
     state.openaiMod = null;
   }
+
+  directorNoteStore = createDirectorNoteStore({
+    onChange() {
+      steeringBarCtrl?.render();
+    },
+  });
+  directorNoteStore.bindPromptReadyListener(state.context, () => state.settings);
 
   toolbarCtrl = createCuratorToolbarController({
     getState,
@@ -295,11 +357,61 @@ export async function initNanoArena() {
       });
       state.activeArenaRun = null;
       settingsUiCtrl?.render();
+      steeringBarCtrl?.render();
       if (modalCtrl?.isOpen()) modalCtrl.render();
+      return result;
+    },
+    async onCommitStitched(runState, { text, donors }) {
+      const result = await commitArenaStitchedResult({
+        runState,
+        stitchedText: text,
+        donorIds: donors,
+        context: state.context,
+      });
+      state.activeArenaRun = null;
+      settingsUiCtrl?.render();
+      steeringBarCtrl?.render();
       return result;
     },
     onOpenCurator() {
       modalCtrl?.open();
+    },
+  });
+
+  stitchSheetCtrl = createStitchSheetController({
+    getState,
+    onCommitted() {
+      steeringBarCtrl?.render();
+    },
+    onToast(msg) {
+      drawerCtrl?.showToast(msg);
+    },
+  });
+
+  reviseSheetCtrl = createReviseSheetController({
+    getState,
+    onCommitted() {
+      steeringBarCtrl?.render();
+    },
+    onToast(msg) {
+      drawerCtrl?.showToast(msg);
+    },
+  });
+
+  steeringBarCtrl = createSteeringBarController({
+    getState,
+    directorNoteStore,
+    onLaunchArenaRegen() {
+      return handleLaunchArena(null, { skipUserSubmit: true });
+    },
+    onOpenRevise() {
+      reviseSheetCtrl?.open();
+    },
+    onOpenStitch() {
+      stitchSheetCtrl?.open();
+    },
+    onToast(msg) {
+      drawerCtrl?.showToast(msg);
     },
   });
 
@@ -317,10 +429,20 @@ export async function initNanoArena() {
     onRefreshCatalog() {
       refreshCatalog(true);
     },
+    onOpenRevise() {
+      reviseSheetCtrl?.open();
+    },
+    onOpenStitch() {
+      stitchSheetCtrl?.open();
+    },
+    onRemoveLegacyGuidedGenerations(force) {
+      return handleRemoveLegacyGuidedGenerations(force);
+    },
   });
 
   toolbarCtrl.render();
   settingsUiCtrl.render();
+  steeringBarCtrl.render();
   bindHostListeners();
 
   // Expose safe public API for debugging, slash macros, and Playwright verification
@@ -332,7 +454,20 @@ export async function initNanoArena() {
     selectModel: handleSelectModelFromUi,
     launchArena: handleLaunchArena,
     syncSelectAndGuard,
+    openRevise: () => reviseSheetCtrl?.open(),
+    openStitch: () => stitchSheetCtrl?.open(),
+    getDirectorNote: () => directorNoteStore?.get() || '',
+    setDirectorNote: (val) => directorNoteStore?.set(val),
+    removeLegacyGuidedGenerations: (force = true) => handleRemoveLegacyGuidedGenerations(force),
   };
+
+  // Automatic one-time legacy GuidedGenerations removal (non-blocking)
+  if (
+    state.settings.autoRemoveGuidedGenerations !== false &&
+    !state.settings.guidedGenerationsRemoved
+  ) {
+    void handleRemoveLegacyGuidedGenerations(false);
+  }
 
   // Load dual NanoGPT catalog asynchronously
   await refreshCatalog(false);
@@ -350,7 +485,6 @@ function bootstrap() {
     });
   }
 
-  // Also initialize if DOM is ready and APP_READY already fired (or in standalone test hosts)
   if (globalThis.document?.readyState === 'loading') {
     globalThis.document.addEventListener('DOMContentLoaded', () => {
       if (!state.initialized && globalThis.SillyTavern?.getContext) {

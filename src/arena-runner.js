@@ -2,6 +2,7 @@ import { CANDIDATE_LETTERS, MAX_ARENA_MODELS, MIN_ARENA_MODELS } from './constan
 import { getOaiSettings } from './curator-sync.js';
 import { recordArenaResult, saveExtensionSettings } from './settings.js';
 import { classifyGenerationError, readChatCompletionResponse } from './sse-parser.js';
+import { injectDirectorNoteIntoMessages } from './director-note.js';
 
 /**
  * Mapping from SillyTavern `chat_completion_source` to its corresponding
@@ -467,6 +468,9 @@ export async function launchParallelArenaRun({
   fetchImpl = globalThis.fetch,
   doc = globalThis.document,
   onUpdate,
+  consumeDirectorNote = null,
+  directorNote = '',
+  skipUserSubmit = false,
 }) {
   const uniqueModels = [...new Set((modelIds || []).filter(Boolean))].slice(0, MAX_ARENA_MODELS);
   if (uniqueModels.length < MIN_ARENA_MODELS) {
@@ -476,11 +480,26 @@ export async function launchParallelArenaRun({
   const baseOai = getOaiSettings(context, openaiMod) || {};
   const source = baseOai.chat_completion_source || 'nanogpt';
 
-  // Step 1: Submit user textarea text cleanly if non-empty
-  const userSubmit = await submitUserTextareaIfNeeded(context, doc);
+  // Step 1: Submit user textarea text cleanly if non-empty (unless skipped for Arena Regen)
+  const userSubmit = skipUserSubmit
+    ? { submitted: false, text: '' }
+    : await submitUserTextareaIfNeeded(context, doc);
 
   // Step 2: Capture exact assembled messages via dryRun (with fallback)
-  const messages = await captureAssembledMessages({ context, openaiMod });
+  let messages = await captureAssembledMessages({ context, openaiMod });
+
+  // Step 2b: Inject ephemeral 1-turn Director Note if present, auto-clearing it after capture
+  const activeDirectorNote =
+    typeof consumeDirectorNote === 'function'
+      ? consumeDirectorNote()
+      : String(directorNote || '').trim();
+  if (activeDirectorNote) {
+    messages = injectDirectorNoteIntoMessages(messages, activeDirectorNote, {
+      role: settings?.directorNoteRole || 'system',
+      depth: settings?.directorNoteDepth ?? 0,
+      mutate: false,
+    });
+  }
 
   // Step 3: Initialize candidate state objects (shuffle display order in Blind Mode)
   const runStartedAt = Date.now();

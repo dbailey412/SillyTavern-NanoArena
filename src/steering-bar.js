@@ -1,0 +1,407 @@
+import { submitUserTextareaIfNeeded } from './arena-runner.js';
+import { MIN_ARENA_MODELS } from './constants.js';
+import { createDirectorNoteStore, injectDirectorNoteIntoMessages } from './director-note.js';
+import { runExpandOutline } from './revise-runner.js';
+import { saveExtensionSettings } from './settings.js';
+import { findLatestAssistantMessage } from './stitch-engine.js';
+
+export { createDirectorNoteStore, injectDirectorNoteIntoMessages };
+
+function escapeHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+const POV_CYCLE = ['1st', '2nd', '3rd'];
+
+/**
+ * Compact collapsible Composer Steering Bar mounted cleanly above `#send_form`
+ * (strictly OUTSIDE `#chat` for TauriTavern `ChatSurface` virtualization safety).
+ */
+export function createSteeringBarController({
+  getState,
+  directorNoteStore,
+  onLaunchArenaRegen,
+  onOpenRevise,
+  onOpenStitch,
+  onToast,
+  doc = globalThis.document,
+}) {
+  let barEl = null;
+  let noteDrawerOpen = false;
+  let regenMenuOpen = false;
+  let isExpanding = false;
+  let expandAbortController = null;
+  let savedOutlineForRestore = null;
+
+  function ensureMounted() {
+    const sendForm = doc?.getElementById?.('send_form');
+    if (!sendForm || !sendForm.parentElement) return null;
+
+    // CRITICAL ChatSurface safety: NEVER mount inside #chat
+    if (sendForm.parentElement.id === 'chat' || sendForm.closest?.('#chat')) {
+      return null;
+    }
+
+    const existing = sendForm.parentElement.querySelector('[data-sna-component="steering-bar"]');
+    if (existing) {
+      barEl = existing;
+      return barEl;
+    }
+
+    barEl = doc.createElement('div');
+    barEl.className = 'sna-steering-bar';
+    barEl.setAttribute('data-sna-component', 'steering-bar');
+
+    // Insert cleanly right above #send_form (outside #chat)
+    sendForm.parentElement.insertBefore(barEl, sendForm);
+
+    barEl.addEventListener('click', async (event) => {
+      const btn = event.target.closest('button[data-sna-steer-action]');
+      if (!btn) return;
+      event.preventDefault();
+      await handleAction(btn);
+    });
+
+    barEl.addEventListener('input', (event) => {
+      if (event.target?.matches?.('[data-sna-role="director-note-input"]')) {
+        directorNoteStore.set(event.target.value);
+        updateNoteIndicator();
+      }
+    });
+
+    return barEl;
+  }
+
+  function updateNoteIndicator() {
+    if (!barEl) return;
+    const hasNote = directorNoteStore.hasNote();
+    const noteBtn = barEl.querySelector('button[data-sna-steer-action="toggle-note"]');
+    if (noteBtn) {
+      noteBtn.classList.toggle('sna-steer-pill-active', hasNote || noteDrawerOpen);
+      let dot = noteBtn.querySelector('.sna-active-dot');
+      if (hasNote && !dot) {
+        dot = doc.createElement('span');
+        dot.className = 'sna-active-dot';
+        dot.setAttribute('aria-hidden', 'true');
+        noteBtn.appendChild(dot);
+      } else if (!hasNote && dot) {
+        dot.remove();
+      }
+    }
+  }
+
+  function pullRegenGuidanceFromTextarea() {
+    const textarea = doc?.getElementById?.('send_textarea');
+    const raw = textarea ? String(textarea.value || '').trim() : '';
+    if (raw) {
+      directorNoteStore.set(raw);
+      textarea.value = '';
+      textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+  }
+
+  async function runSingleModelRegen() {
+    const { context } = getState();
+    pullRegenGuidanceFromTextarea();
+    regenMenuOpen = false;
+    render();
+    if (typeof context?.Generate === 'function') {
+      try {
+        await context.Generate('swipe');
+      } catch (err) {
+        onToast?.(`Regen error: ${err?.message || err}`);
+      }
+    } else {
+      onToast?.('SillyTavern Generate() is unavailable in this host.');
+    }
+  }
+
+  async function runArenaRegen() {
+    pullRegenGuidanceFromTextarea();
+    regenMenuOpen = false;
+    render();
+    await onLaunchArenaRegen?.();
+  }
+
+  async function runExpand() {
+    if (isExpanding) {
+      expandAbortController?.abort();
+      return;
+    }
+
+    const textarea = doc?.getElementById?.('send_textarea');
+    if (!textarea) return;
+
+    const { settings, context, catalogMap, openaiMod } = getState();
+    const originalOutline = textarea.value || '';
+    savedOutlineForRestore = originalOutline;
+    isExpanding = true;
+    expandAbortController = new AbortController();
+    render();
+
+    try {
+      const res = await runExpandOutline({
+        outlineText: originalOutline,
+        pov: settings.expandPov || '1st',
+        catalogMap,
+        settings,
+        context,
+        openaiMod,
+        signal: expandAbortController.signal,
+        onDelta({ content }) {
+          textarea.value = content;
+          textarea.dispatchEvent(new Event('input', { bubbles: true }));
+        },
+      });
+      if (res.content) {
+        textarea.value = res.content;
+        textarea.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+    } catch (err) {
+      if (err?.name !== 'AbortError') {
+        onToast?.(`Expand failed: ${err?.message || err}`);
+        // Restore outline on hard failure if textarea stayed empty
+        if (!textarea.value && savedOutlineForRestore) {
+          textarea.value = savedOutlineForRestore;
+        }
+      }
+    } finally {
+      isExpanding = false;
+      expandAbortController = null;
+      render();
+    }
+  }
+
+  async function handleAction(btn) {
+    const action = btn.dataset.snaSteerAction;
+    const { settings, context } = getState();
+
+    if (action === 'toggle-note') {
+      noteDrawerOpen = !noteDrawerOpen;
+      regenMenuOpen = false;
+      render();
+      if (noteDrawerOpen) {
+        barEl?.querySelector?.('[data-sna-role="director-note-input"]')?.focus?.();
+      }
+      return;
+    }
+
+    if (action === 'clear-note') {
+      directorNoteStore.clear();
+      render();
+      return;
+    }
+
+    if (action === 'regen') {
+      const hasArenaLineup = (settings.arenaModels?.length || 0) >= MIN_ARENA_MODELS;
+      if (hasArenaLineup) {
+        regenMenuOpen = !regenMenuOpen;
+        noteDrawerOpen = false;
+        render();
+      } else {
+        await runSingleModelRegen();
+      }
+      return;
+    }
+
+    if (action === 'regen-single') {
+      await runSingleModelRegen();
+      return;
+    }
+
+    if (action === 'regen-arena') {
+      await runArenaRegen();
+      return;
+    }
+
+    if (action === 'cycle-pov') {
+      const idx = POV_CYCLE.indexOf(settings.expandPov || '1st');
+      settings.expandPov = POV_CYCLE[(idx + 1) % POV_CYCLE.length];
+      saveExtensionSettings(context);
+      render();
+      return;
+    }
+
+    if (action === 'expand') {
+      await runExpand();
+      return;
+    }
+
+    if (action === 'restore-expand') {
+      const textarea = doc?.getElementById?.('send_textarea');
+      if (textarea && savedOutlineForRestore !== null) {
+        textarea.value = savedOutlineForRestore;
+        textarea.dispatchEvent(new Event('input', { bubbles: true }));
+        savedOutlineForRestore = null;
+        render();
+      }
+      return;
+    }
+
+    if (action === 'silent-send') {
+      const res = await submitUserTextareaIfNeeded(context, doc);
+      if (!res.submitted) {
+        onToast?.('Type a message first to Silent Send.');
+      } else {
+        savedOutlineForRestore = null;
+        render();
+      }
+      return;
+    }
+
+    if (action === 'open-revise') {
+      onOpenRevise?.();
+      return;
+    }
+
+    if (action === 'open-stitch') {
+      onOpenStitch?.();
+    }
+  }
+
+  function render() {
+    const { settings, context } = getState();
+    if (!settings?.showSteeringBar) {
+      if (barEl && barEl.isConnected) {
+        barEl.classList.add('sna-hidden');
+      }
+      return;
+    }
+
+    const root = ensureMounted();
+    if (!root) return;
+    root.classList.remove('sna-hidden');
+
+    const noteVal = directorNoteStore.get();
+    const hasNote = directorNoteStore.hasNote();
+    const pov = settings.expandPov || '1st';
+    const latestAssistant = findLatestAssistantMessage(context?.chat, { minSwipes: 1 });
+    const hasMultiSwipe = Boolean(latestAssistant && latestAssistant.swipeCount >= 2);
+    const hasAssistant = Boolean(latestAssistant);
+    const arenaCount = settings.arenaModels?.length || 0;
+
+    root.innerHTML = `
+      <div class="sna-steer-row" role="toolbar" aria-label="NanoArena Composer Steering">
+        <button
+          type="button"
+          class="sna-steer-pill ${hasNote || noteDrawerOpen ? 'sna-steer-pill-active' : ''}"
+          data-sna-steer-action="toggle-note"
+          title="1-turn Director Note (applies to next Send or Arena run, then auto-clears)"
+        >
+          <span>🎬 Note</span>
+          ${hasNote ? '<span class="sna-active-dot" aria-hidden="true"></span>' : ''}
+        </button>
+
+        <button
+          type="button"
+          class="sna-steer-pill ${regenMenuOpen ? 'sna-steer-pill-active' : ''}"
+          data-sna-steer-action="regen"
+          ${hasAssistant ? '' : 'disabled'}
+          title="Guided Regenerate latest reply using Director Note or composer text"
+        >👈 Regen</button>
+
+        <button
+          type="button"
+          class="sna-steer-pill ${isExpanding ? 'sna-steer-pill-danger' : ''}"
+          data-sna-steer-action="expand"
+          title="Expand shorthand outline in composer (or generate next user beat)"
+        >${isExpanding ? '■ Stop' : '✍️ Expand'}</button>
+
+        <button
+          type="button"
+          class="sna-steer-pill sna-steer-pill-compact"
+          data-sna-steer-action="cycle-pov"
+          title="Cycle Expand Outline POV (1st / 2nd / 3rd person)"
+        >${escapeHtml(pov)}</button>
+
+        ${
+          savedOutlineForRestore !== null && !isExpanding
+            ? `<button
+                type="button"
+                class="sna-steer-pill sna-steer-pill-warn"
+                data-sna-steer-action="restore-expand"
+                title="Restore original shorthand outline"
+              >↩ Restore</button>`
+            : ''
+        }
+
+        <button
+          type="button"
+          class="sna-steer-pill"
+          data-sna-steer-action="silent-send"
+          title="Send user message silently without triggering AI generation"
+        >✈️ Silent</button>
+
+        <button
+          type="button"
+          class="sna-steer-pill"
+          data-sna-steer-action="open-revise"
+          ${hasAssistant ? '' : 'disabled'}
+          title="Surgically revise latest AI reply"
+        >✏️ Revise</button>
+
+        ${
+          hasMultiSwipe
+            ? `<button
+                type="button"
+                class="sna-steer-pill sna-steer-pill-accent"
+                data-sna-steer-action="open-stitch"
+                title="Stitch latest assistant swipes together (${latestAssistant.swipeCount} swipes)"
+              >🧬 Stitch</button>`
+            : ''
+        }
+      </div>
+
+      ${
+        noteDrawerOpen
+          ? `
+        <div class="sna-steer-subrow" data-sna-role="director-note-row">
+          <input
+            type="text"
+            class="sna-steer-note-input"
+            data-sna-role="director-note-input"
+            value="${escapeHtml(noteVal)}"
+            placeholder="1-turn Director Note (e.g. Have her notice the mud on his boots)…"
+            autocomplete="off"
+          />
+          ${
+            hasNote
+              ? `<button type="button" class="sna-btn sna-btn-xs sna-btn-ghost" data-sna-steer-action="clear-note" aria-label="Clear Director Note">✕</button>`
+              : ''
+          }
+        </div>
+      `
+          : ''
+      }
+
+      ${
+        regenMenuOpen
+          ? `
+        <div class="sna-steer-subrow sna-steer-regen-row" data-sna-role="regen-chooser">
+          <span class="sna-muted">Guided Regen:</span>
+          <button type="button" class="sna-btn sna-btn-xs" data-sna-steer-action="regen-single">👈 1-Model Regen</button>
+          <button type="button" class="sna-btn sna-btn-xs sna-btn-primary" data-sna-steer-action="regen-arena">⚔️ Arena Regen (${arenaCount})</button>
+        </div>
+      `
+          : ''
+      }
+    `;
+  }
+
+  return {
+    render,
+    openNoteDrawer() {
+      noteDrawerOpen = true;
+      render();
+    },
+    closeSubrows() {
+      noteDrawerOpen = false;
+      regenMenuOpen = false;
+      render();
+    },
+  };
+}

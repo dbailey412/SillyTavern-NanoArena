@@ -23,6 +23,8 @@ export const DEFAULT_PRESETS = [
   },
 ];
 
+export const DEFAULT_REVISE_HELPER_MODEL_ID = 'z-ai/glm-5.3-flash-uncensored';
+
 export const DEFAULT_SETTINGS = Object.freeze({
   activeTierFilter: 'all', // 'all' | 'sub' | 'payg' | 'favorites'
   favorites: [],
@@ -40,6 +42,16 @@ export const DEFAULT_SETTINGS = Object.freeze({
   activePresetId: 'sub-trio',
   arenaPresets: DEFAULT_PRESETS,
   leaderboard: {}, // { [modelId]: { wins: number, appearances: number, blindWins: number, lastWinAt: number } }
+  // v2.0.0 additions
+  autoRemoveGuidedGenerations: true,
+  guidedGenerationsRemoved: false,
+  reviseModelMode: 'sub_helper', // 'active' | 'sub_helper'
+  reviseHelperModelId: DEFAULT_REVISE_HELPER_MODEL_ID,
+  showSteeringBar: true,
+  directorNoteRole: 'system', // 'system' | 'user'
+  directorNoteDepth: 0,
+  expandPov: '1st', // '1st' | '2nd' | '3rd'
+  expandModelMode: 'sub_helper', // 'active' | 'sub_helper'
 });
 
 export const CANDIDATE_LETTERS = ['A', 'B', 'C', 'D'];

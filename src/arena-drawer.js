@@ -1,4 +1,8 @@
+import { countWords } from './arena-runner.js';
+import { runSurgicalRevise } from './revise-runner.js';
 import { saveExtensionSettings } from './settings.js';
+import { buildDonorsFromArenaRun, createStitchSession } from './stitch-engine.js';
+import { mountStitchWorkspace } from './stitch-ui.js';
 
 function escapeHtml(str) {
   return String(str ?? '')
@@ -57,6 +61,7 @@ export function getCandidateDisplayMeta(cand, isBlindMasked) {
 export function createArenaDrawerController({
   getState,
   onPickWinner,
+  onCommitStitched,
   onOpenCurator,
   doc = globalThis.document,
 }) {
@@ -64,10 +69,43 @@ export function createArenaDrawerController({
   let toastEl = null;
   let currentRun = null;
   let activeCardIndex = 0;
+  let stitchModeActive = false;
+  let stitchSession = null;
+  let stitchWorkspace = null;
+  let stitchDonorSignature = '';
   let timerId = null;
   let touchStartX = 0;
   let touchStartY = 0;
   let picking = false;
+
+  // Per-candidate inline Revise UI state (keyed by cand.id)
+  const reviseUiState = new Map();
+
+  function getCandReviseState(candId) {
+    if (!reviseUiState.has(candId)) {
+      const { settings } = getState();
+      reviseUiState.set(candId, {
+        open: false,
+        feedback: '',
+        mode: settings?.reviseModelMode === 'active' ? 'active' : 'sub_helper',
+        streaming: false,
+        error: '',
+        abortController: null,
+      });
+    }
+    return reviseUiState.get(candId);
+  }
+
+  function abortAllRevises() {
+    for (const st of reviseUiState.values()) {
+      try {
+        st.abortController?.abort();
+      } catch {
+        // Ignore
+      }
+    }
+    reviseUiState.clear();
+  }
 
   function ensureDrawer() {
     if (drawerEl && drawerEl.isConnected) return drawerEl;
@@ -84,6 +122,7 @@ export function createArenaDrawerController({
         <header class="sna-arena-header" data-sna-slot="header"></header>
         <nav class="sna-arena-mobile-tabs" data-sna-slot="mobile-tabs" role="tablist"></nav>
         <main class="sna-arena-cards" data-sna-slot="cards"></main>
+        <section class="sna-arena-stitch-panel sna-hidden" data-sna-slot="stitch-panel"></section>
       </div>
     `;
 
@@ -95,6 +134,18 @@ export function createArenaDrawerController({
       if (!btn) return;
       event.preventDefault();
       await handleAction(btn);
+    });
+
+    drawerEl.addEventListener('input', (event) => {
+      const input = event.target.closest('[data-sna-card-revise-input]');
+      if (!input) return;
+      const candId = input.dataset.snaCardReviseInput;
+      const rst = getCandReviseState(candId);
+      rst.feedback = input.value;
+      const runBtn = drawerEl.querySelector(
+        `button[data-sna-arena-action="revise-run"][data-sna-cand-id="${candId}"]`,
+      );
+      if (runBtn) runBtn.disabled = rst.streaming || !rst.feedback.trim();
     });
 
     // Touch swipe left/right on mobile tabs mode
@@ -112,7 +163,7 @@ export function createArenaDrawerController({
     cardsContainer?.addEventListener(
       'touchend',
       (e) => {
-        if (!currentRun || !e.changedTouches || e.changedTouches.length !== 1) return;
+        if (!currentRun || stitchModeActive || !e.changedTouches || e.changedTouches.length !== 1) return;
         const { settings } = getState();
         if (settings.mobileArenaLayout === 'stack') return;
         const dx = e.changedTouches[0].clientX - touchStartX;
@@ -149,6 +200,123 @@ export function createArenaDrawerController({
     }, 4500);
   }
 
+  function ensureStitchMounted() {
+    if (!drawerEl || !currentRun) return;
+    const panel = drawerEl.querySelector('[data-sna-slot="stitch-panel"]');
+    if (!panel) return;
+
+    const donors = buildDonorsFromArenaRun(currentRun);
+    if (donors.length < 2) return;
+
+    const signature = donors.map((d) => `${d.id}:${d.text.length}`).join('|');
+    if (!stitchSession || stitchDonorSignature !== signature) {
+      stitchDonorSignature = signature;
+      stitchSession = createStitchSession({
+        donors,
+        granularity: 'paragraphs',
+        initialBaseIndex: 0,
+      });
+      stitchWorkspace = mountStitchWorkspace({
+        container: panel,
+        session: stitchSession,
+        commitLabel: '✓ Commit Stitched Response',
+        showCleanupButton: false,
+        doc,
+        async onCommit({ text, donors: usedDonors }) {
+          if (picking) return;
+          picking = true;
+          try {
+            currentRun.abortAll();
+            abortAllRevises();
+            currentRun.revealed = true;
+            const res = await onCommitStitched?.(currentRun, {
+              text,
+              donors: usedDonors,
+            });
+            close();
+            if (res) {
+              showToast(
+                `Committed stitched response (${res.candidateCount} candidates also saved as swipes)!`,
+              );
+            }
+          } catch (err) {
+            showToast(`Failed to save stitched response: ${err?.message || err}`);
+          } finally {
+            picking = false;
+          }
+        },
+      });
+    } else {
+      // Sync labels (e.g. after Reveal Models) without resetting draft
+      stitchSession.updateDonorLabels(donors);
+      stitchWorkspace?.render();
+    }
+  }
+
+  async function runCandidateRevise(candId) {
+    if (!currentRun) return;
+    const cand = currentRun.candidates.find((c) => c.id === candId);
+    if (!cand || cand.status !== 'done') return;
+
+    const rst = getCandReviseState(candId);
+    if (rst.streaming || !rst.feedback.trim()) return;
+
+    const { settings, context, catalogMap, openaiMod } = getState();
+    const baseText = cand.content;
+    if (typeof cand.originalContent !== 'string') {
+      cand.originalContent = baseText;
+    }
+
+    rst.streaming = true;
+    rst.error = '';
+    rst.abortController = new AbortController();
+    render();
+
+    try {
+      const res = await runSurgicalRevise({
+        originalText: baseText,
+        feedback: rst.feedback,
+        modeOverride: rst.mode,
+        catalogMap,
+        settings,
+        context,
+        openaiMod,
+        signal: rst.abortController.signal,
+        onDelta({ content }) {
+          cand.content = content;
+          cand.wordCount = countWords(content);
+          const cardEl = drawerEl?.querySelector?.(`[data-sna-card-id="${cand.id}"]`);
+          const contentEl = cardEl?.querySelector?.('.sna-rp-content');
+          if (contentEl) {
+            contentEl.innerHTML = formatRpHtml(content);
+          }
+          const wcEl = cardEl?.querySelector?.('[data-sna-wordcount]');
+          if (wcEl) wcEl.textContent = `${cand.wordCount}w`;
+        },
+      });
+      if (res.content.trim()) {
+        cand.content = res.content;
+        cand.revisedContent = res.content;
+        cand.isShowingRevised = true;
+        cand.revisionFeedback = rst.feedback.trim();
+        cand.revisionModelId = res.modelId;
+        cand.wordCount = countWords(res.content);
+        rst.open = false;
+        rst.feedback = '';
+        // Invalidate cached stitch session so Stitch sees revised text if opened next
+        stitchDonorSignature = '';
+      }
+    } catch (err) {
+      if (err?.name !== 'AbortError') {
+        rst.error = err?.message || String(err);
+      }
+    } finally {
+      rst.streaming = false;
+      rst.abortController = null;
+      render();
+    }
+  }
+
   async function handleAction(btn) {
     const action = btn.dataset.snaArenaAction;
     if (!currentRun && action !== 'close') return;
@@ -156,6 +324,7 @@ export function createArenaDrawerController({
 
     if (action === 'close') {
       currentRun?.abortAll();
+      abortAllRevises();
       close();
       return;
     }
@@ -172,6 +341,7 @@ export function createArenaDrawerController({
     }
     if (action === 'reveal') {
       currentRun.revealed = true;
+      if (stitchModeActive) ensureStitchMounted();
       render();
       return;
     }
@@ -184,15 +354,74 @@ export function createArenaDrawerController({
     if (action === 'select-tab') {
       const idx = Number(btn.dataset.snaIndex);
       if (Number.isInteger(idx) && idx >= 0 && idx < currentRun.candidates.length) {
+        stitchModeActive = false;
         activeCardIndex = idx;
         render();
       }
       return;
     }
+    if (action === 'open-stitch-tab') {
+      const doneCount = currentRun.candidates.filter(
+        (c) => c.status === 'done' && c.content.trim(),
+      ).length;
+      if (doneCount < 2) return;
+      stitchModeActive = !stitchModeActive || btn.dataset.snaForceOpen === '1';
+      if (stitchModeActive) {
+        ensureStitchMounted();
+      }
+      render();
+      return;
+    }
     if (action === 'edit-lineup') {
       currentRun?.abortAll();
+      abortAllRevises();
       close();
       onOpenCurator?.();
+      return;
+    }
+    if (action === 'revise-toggle') {
+      const candId = btn.dataset.snaCandId;
+      const rst = getCandReviseState(candId);
+      rst.open = !rst.open;
+      rst.error = '';
+      render();
+      if (rst.open) {
+        drawerEl
+          ?.querySelector?.(`[data-sna-card-revise-input="${candId}"]`)
+          ?.focus?.();
+      }
+      return;
+    }
+    if (action === 'revise-mode') {
+      const candId = btn.dataset.snaCandId;
+      const rst = getCandReviseState(candId);
+      rst.mode = btn.dataset.snaReviseMode === 'active' ? 'active' : 'sub_helper';
+      render();
+      return;
+    }
+    if (action === 'revise-run') {
+      await runCandidateRevise(btn.dataset.snaCandId);
+      return;
+    }
+    if (action === 'revise-stop') {
+      const rst = getCandReviseState(btn.dataset.snaCandId);
+      rst.abortController?.abort();
+      return;
+    }
+    if (action === 'revise-revert') {
+      const candId = btn.dataset.snaCandId;
+      const cand = currentRun.candidates.find((c) => c.id === candId);
+      if (!cand || typeof cand.originalContent !== 'string') return;
+      if (cand.isShowingRevised) {
+        cand.content = cand.originalContent;
+        cand.isShowingRevised = false;
+      } else if (typeof cand.revisedContent === 'string') {
+        cand.content = cand.revisedContent;
+        cand.isShowingRevised = true;
+      }
+      cand.wordCount = countWords(cand.content);
+      stitchDonorSignature = '';
+      render();
       return;
     }
     if (action === 'pick') {
@@ -201,6 +430,7 @@ export function createArenaDrawerController({
       picking = true;
       try {
         currentRun.abortAll();
+        abortAllRevises();
         currentRun.revealed = true;
         currentRun.pickedCandidateId = candId;
         const result = await onPickWinner?.(currentRun, candId);
@@ -273,7 +503,10 @@ export function createArenaDrawerController({
     const layout = settings.mobileArenaLayout === 'stack' ? 'stack' : 'tabs';
     const isBlindMasked = Boolean(currentRun.wasBlind && !currentRun.revealed);
     const anyStreaming = currentRun.candidates.some((c) => c.status === 'streaming');
-    const doneCount = currentRun.candidates.filter((c) => c.status === 'done').length;
+    const doneCount = currentRun.candidates.filter(
+      (c) => c.status === 'done' && c.content.trim().length > 0,
+    ).length;
+    const canStitch = doneCount >= 2;
 
     const headerSlot = drawerEl.querySelector('[data-sna-slot="header"]');
     if (headerSlot) {
@@ -284,13 +517,22 @@ export function createArenaDrawerController({
         </div>
         <div class="sna-arena-header-actions">
           ${
+            canStitch
+              ? `<button type="button" class="sna-btn sna-btn-sm ${stitchModeActive ? 'sna-btn-primary' : 'sna-btn-accent'}" data-sna-arena-action="open-stitch-tab">${stitchModeActive ? '← Cards' : '🧬 Stitch'}</button>`
+              : ''
+          }
+          ${
             isBlindMasked
               ? `<button type="button" class="sna-btn sna-btn-sm sna-btn-accent" data-sna-arena-action="reveal">👁 Reveal Models</button>`
               : ''
           }
-          <button type="button" class="sna-btn sna-btn-sm sna-btn-ghost sna-mobile-only" data-sna-arena-action="toggle-layout">
-            ${layout === 'stack' ? '▤ Tabs View' : '☰ Stack View'}
-          </button>
+          ${
+            !stitchModeActive
+              ? `<button type="button" class="sna-btn sna-btn-sm sna-btn-ghost sna-mobile-only" data-sna-arena-action="toggle-layout">
+                  ${layout === 'stack' ? '▤ Tabs View' : '☰ Stack View'}
+                </button>`
+              : ''
+          }
           ${
             anyStreaming
               ? `<button type="button" class="sna-btn sna-btn-sm sna-btn-danger" data-sna-arena-action="cancel-all">■ Cancel All</button>`
@@ -303,8 +545,8 @@ export function createArenaDrawerController({
 
     const tabsSlot = drawerEl.querySelector('[data-sna-slot="mobile-tabs"]');
     if (tabsSlot) {
-      tabsSlot.classList.toggle('sna-hidden', layout === 'stack');
-      tabsSlot.innerHTML = currentRun.candidates
+      tabsSlot.classList.toggle('sna-hidden', layout === 'stack' && !stitchModeActive);
+      const candTabs = currentRun.candidates
         .map((cand, idx) => {
           const meta = getCandidateDisplayMeta(cand, isBlindMasked);
           const statusDot =
@@ -318,21 +560,51 @@ export function createArenaDrawerController({
           const shortLabel = isBlindMasked
             ? `${statusDot} ${cand.letter}`
             : `${statusDot} ${cand.letter}: ${meta.title.slice(0, 14)}`;
+          const isActive = !stitchModeActive && idx === activeCardIndex;
           return `
             <button
               type="button"
-              class="sna-arena-tab ${idx === activeCardIndex ? 'sna-arena-tab-active' : ''}"
+              class="sna-arena-tab ${isActive ? 'sna-arena-tab-active' : ''}"
               data-sna-arena-action="select-tab"
               data-sna-index="${idx}"
               role="tab"
-              aria-selected="${idx === activeCardIndex ? 'true' : 'false'}"
+              aria-selected="${isActive ? 'true' : 'false'}"
             >${escapeHtml(shortLabel)}</button>
           `;
         })
         .join('');
+
+      const stitchTab = canStitch
+        ? `
+          <button
+            type="button"
+            class="sna-arena-tab sna-arena-tab-stitch ${stitchModeActive ? 'sna-arena-tab-active' : ''}"
+            data-sna-arena-action="open-stitch-tab"
+            data-sna-force-open="1"
+            role="tab"
+            aria-selected="${stitchModeActive ? 'true' : 'false'}"
+          >🧬 Stitch</button>
+        `
+        : '';
+
+      tabsSlot.innerHTML = candTabs + stitchTab;
     }
 
     const cardsSlot = drawerEl.querySelector('[data-sna-slot="cards"]');
+    const stitchPanel = drawerEl.querySelector('[data-sna-slot="stitch-panel"]');
+
+    if (stitchPanel) {
+      stitchPanel.classList.toggle('sna-hidden', !stitchModeActive);
+    }
+    if (cardsSlot) {
+      cardsSlot.classList.toggle('sna-hidden', stitchModeActive);
+    }
+
+    if (stitchModeActive) {
+      ensureStitchMounted();
+      return;
+    }
+
     if (cardsSlot) {
       cardsSlot.className = `sna-arena-cards sna-layout-${layout} sna-cols-${currentRun.candidates.length}`;
       cardsSlot.innerHTML = currentRun.candidates
@@ -341,6 +613,8 @@ export function createArenaDrawerController({
           const isMobileActive = idx === activeCardIndex;
           const elapsedStr = `${(cand.elapsedMs / 1000).toFixed(1)}s`;
           const canPick = cand.status === 'done' && cand.content.trim().length > 0;
+          const rst = getCandReviseState(cand.id);
+          const hasOriginal = typeof cand.originalContent === 'string';
 
           let bodyHtml = '';
           if (cand.status === 'error' || cand.status === 'aborted') {
@@ -360,11 +634,55 @@ export function createArenaDrawerController({
                 </details>
               `
               : '';
+            const revisedBanner =
+              hasOriginal && cand.isShowingRevised
+                ? `<div class="sna-revised-banner">✏️ Revised${cand.revisionFeedback ? `: "${escapeHtml(cand.revisionFeedback)}"` : ''}</div>`
+                : '';
             const contentHtml = cand.content
               ? formatRpHtml(cand.content)
               : `<div class="sna-streaming-placeholder">Generating response…</div>`;
-            bodyHtml = `${reasoningHtml}<div class="sna-rp-content">${contentHtml}</div>`;
+            bodyHtml = `${reasoningHtml}${revisedBanner}<div class="sna-rp-content">${contentHtml}</div>`;
           }
+
+          const inlineReviseHtml =
+            canPick && rst.open
+              ? `
+                <div class="sna-inline-revise-box" data-sna-role="card-revise-panel">
+                  <div class="sna-inline-revise-modes">
+                    <button
+                      type="button"
+                      class="sna-pill ${rst.mode === 'sub_helper' ? 'sna-pill-active' : ''}"
+                      data-sna-arena-action="revise-mode"
+                      data-sna-cand-id="${escapeHtml(cand.id)}"
+                      data-sna-revise-mode="sub_helper"
+                    >🟢 Sub Helper ($0)</button>
+                    <button
+                      type="button"
+                      class="sna-pill ${rst.mode === 'active' ? 'sna-pill-active' : ''}"
+                      data-sna-arena-action="revise-mode"
+                      data-sna-cand-id="${escapeHtml(cand.id)}"
+                      data-sna-revise-mode="active"
+                    >Active Model</button>
+                  </div>
+                  <input
+                    type="text"
+                    class="sna-steer-note-input"
+                    data-sna-card-revise-input="${escapeHtml(cand.id)}"
+                    value="${escapeHtml(rst.feedback)}"
+                    placeholder="Keep everything, just…"
+                  />
+                  ${rst.error ? `<div class="sna-card-error">${escapeHtml(rst.error)}</div>` : ''}
+                  <div class="sna-inline-revise-actions">
+                    ${
+                      rst.streaming
+                        ? `<button type="button" class="sna-btn sna-btn-sm sna-btn-danger" data-sna-arena-action="revise-stop" data-sna-cand-id="${escapeHtml(cand.id)}">■ Stop</button>`
+                        : `<button type="button" class="sna-btn sna-btn-sm sna-btn-primary" data-sna-arena-action="revise-run" data-sna-cand-id="${escapeHtml(cand.id)}" ${rst.feedback.trim() ? '' : 'disabled'}>▶ Run Revise</button>`
+                    }
+                    <button type="button" class="sna-btn sna-btn-sm sna-btn-ghost" data-sna-arena-action="revise-toggle" data-sna-cand-id="${escapeHtml(cand.id)}">Cancel</button>
+                  </div>
+                </div>
+              `
+              : '';
 
           return `
             <article
@@ -383,7 +701,7 @@ export function createArenaDrawerController({
                 <div class="sna-card-badges">
                   ${meta.tierBadge}
                   <span class="sna-chip" data-sna-timer="${escapeHtml(cand.id)}">${elapsedStr}</span>
-                  <span class="sna-chip">${cand.wordCount}w</span>
+                  <span class="sna-chip" data-sna-wordcount="${escapeHtml(cand.id)}">${cand.wordCount}w</span>
                 </div>
               </div>
 
@@ -391,11 +709,23 @@ export function createArenaDrawerController({
                 ${bodyHtml}
               </div>
 
+              ${inlineReviseHtml}
+
               <div class="sna-card-footer">
                 ${
                   cand.status === 'streaming'
                     ? `<button type="button" class="sna-btn sna-btn-danger sna-btn-block" data-sna-arena-action="abort-card" data-sna-cand-id="${escapeHtml(cand.id)}">■ Abort</button>`
-                    : `<button type="button" class="sna-btn sna-btn-primary sna-btn-block" data-sna-arena-action="pick" data-sna-cand-id="${escapeHtml(cand.id)}" ${canPick ? '' : 'disabled'}>✓ Choose This Response</button>`
+                    : `
+                      <div class="sna-card-footer-row">
+                        <button type="button" class="sna-btn sna-btn-primary sna-card-pick-btn" data-sna-arena-action="pick" data-sna-cand-id="${escapeHtml(cand.id)}" ${canPick && !rst.streaming ? '' : 'disabled'}>✓ Choose</button>
+                        <button type="button" class="sna-btn sna-btn-sm ${rst.open ? 'sna-btn-accent' : ''}" data-sna-arena-action="revise-toggle" data-sna-cand-id="${escapeHtml(cand.id)}" ${canPick ? '' : 'disabled'}>✏️ Revise</button>
+                        ${
+                          hasOriginal
+                            ? `<button type="button" class="sna-btn sna-btn-sm sna-btn-ghost" data-sna-arena-action="revise-revert" data-sna-cand-id="${escapeHtml(cand.id)}" title="Toggle between original and revised version">${cand.isShowingRevised ? '↩ Original' : '↪ Revised'}</button>`
+                            : ''
+                        }
+                      </div>
+                    `
                 }
               </div>
             </article>
@@ -409,6 +739,11 @@ export function createArenaDrawerController({
     ensureDrawer();
     currentRun = runState;
     activeCardIndex = 0;
+    stitchModeActive = false;
+    stitchSession = null;
+    stitchWorkspace = null;
+    stitchDonorSignature = '';
+    abortAllRevises();
     picking = false;
     drawerEl.classList.remove('sna-hidden');
     render();
@@ -418,12 +753,20 @@ export function createArenaDrawerController({
   function updateRun(runState) {
     if (!currentRun || currentRun.id !== runState.id) return;
     currentRun = runState;
-    render();
+    // Avoid re-rendering Stitch panel mid-edit if user is already in Stitch mode
+    if (!stitchModeActive) {
+      render();
+    }
   }
 
   function close() {
     stopTicker();
+    abortAllRevises();
     currentRun = null;
+    stitchModeActive = false;
+    stitchSession = null;
+    stitchWorkspace = null;
+    stitchDonorSignature = '';
     drawerEl?.classList.add('sna-hidden');
   }
 

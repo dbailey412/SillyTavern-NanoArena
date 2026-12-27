@@ -1,9 +1,9 @@
 {
   "name": "sillytavern-nanoarena",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "private": true,
   "type": "module",
-  "description": "NanoGPT Catalog Curator, Auto-PAYG Billing Guard, and Parallel Multi-Model Arena extension for SillyTavern and TauriTavern.",
+  "description": "NanoGPT Catalog Curator, Auto-PAYG Billing Guard, Parallel Multi-Model Arena, Mobile Stitcher, Surgical Revise, and Composer Steering Bar for SillyTavern and TauriTavern.",
   "scripts": {
     "test": "npm run test:unit && npm run test:e2e",
     "test:unit": "node --test tests/unit/*.test.js",

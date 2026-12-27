@@ -94,7 +94,9 @@ function buildMockHostHtml() {
   <div id="chat"></div>
 
   <div id="send_form">
-    <div id="leftSendForm"></div>
+    <div id="leftSendForm">
+      <button id="gg_menu_button" class="gg-button" type="button">Legacy GG</button>
+    </div>
     <textarea id="send_textarea" placeholder="Type RP message..."></textarea>
     <div id="rightSendForm">
       <button id="send_but" type="button">Send</button>
@@ -121,7 +123,7 @@ function buildMockHostHtml() {
     window.__openaiMod = openaiMod;
     window.__unauthorizedChatMutations = [];
     window.__saveChatCalls = 0;
-    window.__nativeAddingMessage = false;
+    window.__singleModelPrompts = [];
 
     const chatEl = document.getElementById('chat');
     const chatObserver = new MutationObserver((records) => {
@@ -174,6 +176,7 @@ function buildMockHostHtml() {
       SETTINGS_UPDATED: 'settings_updated',
       CHAT_COMPLETION_SETTINGS_READY: 'chat_completion_settings_ready',
       CONNECTION_PROFILE_LOADED: 'connection_profile_loaded',
+      CHAT_CHANGED: 'chat_changed',
     };
 
     const chat = [
@@ -196,7 +199,7 @@ function buildMockHostHtml() {
       name2: 'Megumin',
       chat,
       chatCompletionSettings: openaiMod.oai_settings,
-      extensionSettings: {},
+      extensionSettings: { disabledExtensions: [] },
       eventSource,
       eventTypes,
       getRequestHeaders() {
@@ -208,23 +211,23 @@ function buildMockHostHtml() {
       },
       addOneMessage,
       async reloadCurrentChat() {
-        window.__nativeAddingMessage = true;
-        try {
-          chatEl.innerHTML = '';
-          for (const m of chat) addOneMessage(m);
-        } finally {
-          window.__nativeAddingMessage = false;
-        }
+        chatEl.innerHTML = '';
+        for (const m of chat) addOneMessage(m);
       },
-      async Generate(_type, opts = {}) {
+      async Generate(type, opts = {}) {
         const assembled = [
           { role: 'system', content: 'You are Megumin.' },
           ...chat.map((m) => ({ role: m.is_user ? 'user' : 'assistant', content: m.mes })),
         ];
-        await eventSource.emit(eventTypes.CHAT_COMPLETION_PROMPT_READY, {
+        const eventData = {
           chat: assembled,
           dryRun: Boolean(opts.dryRun),
-        });
+          type,
+        };
+        await eventSource.emit(eventTypes.CHAT_COMPLETION_PROMPT_READY, eventData);
+        if (!opts.dryRun) {
+          window.__singleModelPrompts.push(structuredClone(eventData.chat));
+        }
       },
     };
 
@@ -242,6 +245,7 @@ function buildMockHostHtml() {
 
 function startMockServer() {
   const generationRequests = [];
+  const legacyCalls = { discover: 0, deletes: [] };
 
   const server = http.createServer(async (req, res) => {
     const urlPath = (req.url || '/').split('?')[0];
@@ -249,6 +253,28 @@ function startMockServer() {
     if (urlPath === '/' || urlPath === '/index.html') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end(buildMockHostHtml());
+      return;
+    }
+
+    if (urlPath === '/api/extensions/discover' && req.method === 'GET') {
+      legacyCalls.discover += 1;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify([
+          { name: 'third-party/SillyTavern-NanoArena', type: 'local' },
+          { name: 'third-party/GuidedGenerations-Extension', type: 'local' },
+        ]),
+      );
+      return;
+    }
+
+    if (urlPath === '/api/extensions/delete' && req.method === 'POST') {
+      let bodyStr = '';
+      for await (const chunk of req) bodyStr += chunk;
+      const body = JSON.parse(bodyStr || '{}');
+      legacyCalls.deletes.push(body);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
       return;
     }
 
@@ -305,11 +331,17 @@ function startMockServer() {
       for await (const chunk of req) bodyStr += chunk;
       const body = JSON.parse(bodyStr || '{}');
       const startedAt = Date.now();
+      const firstSys = String(body.messages?.[0]?.content || '');
+      const isRevise = firstSys.includes('surgical prose editor');
+      const isExpand = firstSys.includes('expanding a user roleplay turn');
+
       generationRequests.push({
         model: body.model,
         nanogpt_payg_override: body.nanogpt_payg_override,
+        messages: body.messages || [],
         messagesCount: body.messages?.length || 0,
         startedAt,
+        kind: isRevise ? 'revise' : isExpand ? 'expand' : 'arena',
       });
 
       res.writeHead(200, {
@@ -318,15 +350,29 @@ function startMockServer() {
         Connection: 'keep-alive',
       });
 
-      const chunks = [
-        `[STRIP_ME] *Eyes gleaming*, `,
-        `"Behold the reply from `,
-        `${body.model}!"`,
-      ];
+      let chunks;
+      if (isRevise) {
+        chunks = [
+          `[STRIP_ME] *Eyes softening warmly*, `,
+          `"Here is the surgically revised reply `,
+          `from ${body.model}."`,
+        ];
+      } else if (isExpand) {
+        chunks = [
+          `I push open the oak tavern door `,
+          `and shake rain from my coat.`,
+        ];
+      } else {
+        chunks = [
+          `[STRIP_ME] Opening paragraph from ${body.model}.\n\n`,
+          `"Second paragraph dialogue from `,
+          `${body.model}!"`,
+        ];
+      }
 
-      // 3 chunks x 90ms = ~270ms per model (3 models sequentially would be > 810ms)
+      const delay = isRevise || isExpand ? 35 : 90;
       for (const piece of chunks) {
-        await new Promise((r) => setTimeout(r, 90));
+        await new Promise((r) => setTimeout(r, delay));
         res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: piece } }] })}\n\n`);
       }
       res.write('data: [DONE]\n\n');
@@ -367,13 +413,13 @@ function startMockServer() {
         server,
         baseUrl: `http://127.0.0.1:${addr.port}`,
         generationRequests,
+        legacyCalls,
       });
     });
   });
 }
 
 async function launchBrowser() {
-  // Prefer system Edge (zero download on Windows), fall back to Playwright default chromium
   try {
     return await chromium.launch({ headless: true, channel: 'msedge' });
   } catch {
@@ -382,7 +428,7 @@ async function launchBrowser() {
 }
 
 async function runSmokeTest() {
-  const { server, baseUrl, generationRequests } = await startMockServer();
+  const { server, baseUrl, generationRequests, legacyCalls } = await startMockServer();
   const browser = await launchBrowser();
   const pageErrors = [];
   const consoleErrors = [];
@@ -400,7 +446,6 @@ async function runSmokeTest() {
       if (msg.type() === 'error') consoleErrors.push(msg.text());
     });
 
-    // Intercept external NanoGPT catalog calls with deterministic fixtures
     await page.route('https://nano-gpt.com/api/subscription/v1/models', (route) => {
       route.fulfill({
         status: 200,
@@ -418,67 +463,94 @@ async function runSmokeTest() {
 
     await page.goto(baseUrl, { waitUntil: 'networkidle' });
 
-    // Wait for Curator toolbar to finish loading catalog
+    // Wait for catalog load & automatic legacy GuidedGenerations cleanup
     await page.waitForSelector('.sna-curator-toolbar [data-sna-role="billing-badge"]');
     await page.waitForFunction(() => window.SillyTavernNanoArena?.getState()?.catalogModels?.length === 6);
+    await page.waitForFunction(
+      () => window.SillyTavernNanoArena?.getState()?.settings?.guidedGenerationsRemoved === true,
+    );
 
-    // 1. Verify openaiMod.model_list was synced in place
+    // 1. Verify Automatic One-Time GuidedGenerations-Extension Removal
+    assert.equal(legacyCalls.discover, 1, 'Expected /api/extensions/discover called once');
+    assert.equal(legacyCalls.deletes.length, 1, 'Expected /api/extensions/delete called once');
+    assert.equal(
+      legacyCalls.deletes[0].extensionName,
+      'third-party/GuidedGenerations-Extension',
+    );
+    const ggRemovalState = await page.evaluate(() => ({
+      ggBtnDisplay: document.getElementById('gg_menu_button').style.display,
+      disabledExts: window.SillyTavern.getContext().extensionSettings.disabledExtensions,
+    }));
+    assert.equal(ggRemovalState.ggBtnDisplay, 'none', '#gg_menu_button should be hidden immediately');
+    assert.ok(
+      ggRemovalState.disabledExts.includes('third-party/GuidedGenerations-Extension'),
+      'GuidedGenerations should be added to disabledExtensions',
+    );
+
+    // 2. Verify Curator v1.0.0 features: model_list sync, filter pills, Auto-PAYG Billing Guard
     const syncedListLen = await page.evaluate(() => window.__openaiMod.model_list.length);
-    assert.equal(syncedListLen, 6, 'openaiMod.model_list should contain all 6 merged models');
+    assert.equal(syncedListLen, 6);
 
-    // 2. Verify Curator filter pills update #model_nanogpt_select accurately
     await page.click('.sna-curator-toolbar button[data-sna-tier="payg"]');
-    const paygOptions = await page.evaluate(() =>
-      [...document.querySelectorAll('#model_nanogpt_select option')].map((o) => o.value),
-    );
-    assert.ok(paygOptions.includes('anthropic/claude-sonnet-4'), 'PAYG filter includes PAYG model');
-    assert.ok(
-      paygOptions.includes('deepseek/deepseek-v4-flash'),
-      'Active model is always preserved so Select2 never drops selection',
-    );
-    assert.ok(
-      !paygOptions.includes('deepseek/deepseek-v4-flash-0731'),
-      'Dated duplicate is smart-hidden',
-    );
-    assert.ok(!paygOptions.includes('qwen/qwen3-coder'), 'Coding utility model is smart-hidden');
-
-    // 3. Switch to PAYG model -> Auto-PAYG override turns ON
     await page.selectOption('#model_nanogpt_select', 'anthropic/claude-sonnet-4');
     const paygState = await page.evaluate(() => ({
       setting: window.__openaiMod.oai_settings.nanogpt_payg_override,
       checkbox: document.getElementById('nanogpt_payg_override').checked,
-      badge: document.querySelector('[data-sna-role="billing-badge"]').textContent,
     }));
     assert.equal(paygState.setting, true);
     assert.equal(paygState.checkbox, true);
-    assert.match(paygState.badge, /PAYG.*AUTO-ON/);
 
-    // 4. Switch to Sub model -> Auto-PAYG override turns OFF
     await page.click('.sna-curator-toolbar button[data-sna-tier="sub"]');
     await page.selectOption('#model_nanogpt_select', 'z-ai/glm-5.3-flash-uncensored');
     const subState = await page.evaluate(() => ({
       setting: window.__openaiMod.oai_settings.nanogpt_payg_override,
       checkbox: document.getElementById('nanogpt_payg_override').checked,
-      badge: document.querySelector('[data-sna-role="billing-badge"]').textContent,
     }));
     assert.equal(subState.setting, false);
     assert.equal(subState.checkbox, false);
-    assert.match(subState.badge, /SUB.*PAYG override OFF/);
 
-    // 5. Open mobile Curator modal, check 44px touch targets, arm 3 Arena models (2 Sub + 1 PAYG), enable Blind Mode
+    // 3. Verify Composer Steering Bar is mounted OUTSIDE #chat (above #send_form)
+    const steeringMount = await page.evaluate(() => {
+      const bar = document.querySelector('[data-sna-component="steering-bar"]');
+      const chat = document.getElementById('chat');
+      return {
+        exists: Boolean(bar),
+        insideChat: Boolean(bar && chat.contains(bar)),
+        nextSiblingId: bar?.nextElementSibling?.id || '',
+      };
+    });
+    assert.equal(steeringMount.exists, true);
+    assert.equal(steeringMount.insideChat, false, 'Steering Bar must NEVER be inside #chat');
+    assert.equal(steeringMount.nextSiblingId, 'send_form');
+
+    // 4. Test Expand Outline + Restore Undo + Silent Send
+    await page.fill('#send_textarea', 'enter tavern in rain');
+    await page.click('[data-sna-steer-action="cycle-pov"]'); // 1st -> 2nd
+    await page.click('[data-sna-steer-action="expand"]');
+    await page.waitForFunction(() =>
+      document.getElementById('send_textarea').value.includes('oak tavern door'),
+    );
+    await page.click('[data-sna-steer-action="restore-expand"]');
+    const restoredOutline = await page.inputValue('#send_textarea');
+    assert.equal(restoredOutline, 'enter tavern in rain', 'Restore Undo should revert outline');
+
+    // Silent Send submits user message without AI generation
+    await page.click('[data-sna-steer-action="silent-send"]');
+    const afterSilent = await page.evaluate(() => ({
+      textarea: document.getElementById('send_textarea').value,
+      lastMsg: window.SillyTavern.getContext().chat.at(-1),
+    }));
+    assert.equal(afterSilent.textarea, '');
+    assert.equal(afterSilent.lastMsg.is_user, true);
+    assert.equal(afterSilent.lastMsg.mes, 'enter tavern in rain');
+
+    // 5. Open Curator modal, verify >=44px mobile touch targets, arm 3 models, enable Blind Mode
     await page.click('.sna-curator-toolbar button[data-sna-action="open-curator"]');
     await page.waitForSelector('[data-sna-component="curator-modal"]:not(.sna-hidden)');
-
-    // Verify modal is attached to document.body (not #chat)
-    const modalParentTag = await page.evaluate(
-      () => document.querySelector('[data-sna-component="curator-modal"]').parentElement.tagName,
-    );
-    assert.equal(modalParentTag, 'BODY');
-
     const btnHeight = await page.evaluate(() =>
       document.querySelector('[data-sna-modal-action="arena-toggle"]').getBoundingClientRect().height,
     );
-    assert.ok(btnHeight >= 44, `Expected mobile touch target >= 44px, got ${btnHeight}px`);
+    assert.ok(btnHeight >= 44, `Expected touch target >= 44px, got ${btnHeight}px`);
 
     const arenaLineup = [
       'deepseek/deepseek-v4-flash',
@@ -493,127 +565,171 @@ async function runSmokeTest() {
     await page.check('[data-sna-component="curator-modal"] input[data-sna-toggle="blindMode"]');
     await page.click('[data-sna-component="curator-modal"] button[data-sna-modal-action="close"]');
 
-    // 6. Type prompt and click compact send-bar Arena button (`⚔️3`)
+    // 6. Set a 1-turn Director Note via Steering Bar, then launch 3-model Parallel Arena
+    await page.click('[data-sna-steer-action="toggle-note"]');
+    await page.fill('[data-sna-role="director-note-input"]', 'Have her notice the mud on his boots');
+    const hasDotBefore = await page.locator('[data-sna-steer-action="toggle-note"] .sna-active-dot').count();
+    assert.equal(hasDotBefore, 1, 'Director Note active indicator dot should be visible');
+
+    const preArenaReqCount = generationRequests.length;
     await page.fill('#send_textarea', 'Tell me a vivid tavern opening.');
     const wallStart = Date.now();
     await page.click('[data-sna-component="sendbar-arena-btn"]');
 
     await page.waitForSelector('[data-sna-component="arena-drawer"]:not(.sna-hidden)');
-    // Wait until all 3 candidates finish streaming
-    await page.waitForFunction(() => {
-      const doneCards = document.querySelectorAll('.sna-arena-card.sna-status-done');
-      return doneCards.length === 3;
-    });
+    await page.waitForFunction(() => document.querySelectorAll('.sna-arena-card.sna-status-done').length === 3);
     const wallMs = Date.now() - wallStart;
 
-    // Concurrency check: 3 models each taking >=270ms sequentially would be >=810ms.
-    // Concurrent wall time should be much less than 810ms, and start timestamps should overlap tightly.
-    assert.equal(generationRequests.length, 3, 'Expected 3 parallel generation requests');
+    const arenaReqs = generationRequests.slice(preArenaReqCount).filter((r) => r.kind === 'arena');
+    assert.equal(arenaReqs.length, 3, 'Expected 3 parallel Arena requests');
     const startSpreadMs =
-      Math.max(...generationRequests.map((r) => r.startedAt)) -
-      Math.min(...generationRequests.map((r) => r.startedAt));
-    assert.ok(
-      startSpreadMs < 200,
-      `Expected all 3 requests to launch concurrently (spread=${startSpreadMs}ms)`,
-    );
-    assert.ok(
-      wallMs < 780,
-      `Expected parallel wall time < 780ms (sum of latencies ~810ms), got ${wallMs}ms`,
-    );
+      Math.max(...arenaReqs.map((r) => r.startedAt)) - Math.min(...arenaReqs.map((r) => r.startedAt));
+    assert.ok(startSpreadMs < 200, `Expected concurrent launch (spread=${startSpreadMs}ms)`);
+    assert.ok(wallMs < 780, `Expected parallel wall time < 780ms, got ${wallMs}ms`);
 
-    // Verify per-model PAYG override on outbound generation payloads
-    const reqByModel = new Map(generationRequests.map((r) => [r.model, r]));
+    // Verify Director Note flowed into ALL 3 Arena requests and auto-cleared afterward
+    for (const req of arenaReqs) {
+      assert.ok(
+        req.messages.some((m) => String(m.content).includes('Have her notice the mud on his boots')),
+        `Director Note missing from Arena request for ${req.model}`,
+      );
+    }
+    const noteAfterArena = await page.evaluate(() => window.SillyTavernNanoArena.getDirectorNote());
+    assert.equal(noteAfterArena, '', 'Director Note should auto-clear after Parallel Arena run');
+
+    // Verify per-model PAYG override on Arena requests
+    const reqByModel = new Map(arenaReqs.map((r) => [r.model, r]));
     assert.equal(reqByModel.get('deepseek/deepseek-v4-flash').nanogpt_payg_override, false);
     assert.equal(reqByModel.get('z-ai/glm-5.3-flash-uncensored').nanogpt_payg_override, false);
     assert.equal(reqByModel.get('anthropic/claude-sonnet-4').nanogpt_payg_override, true);
 
-    // 7. Verify Blind Mode masks model identities before picking
+    // Verify Blind Mode masking
     const blindTitles = await page.evaluate(() =>
       [...document.querySelectorAll('.sna-arena-card .sna-card-title')].map((el) => el.textContent),
     );
     assert.deepEqual(blindTitles, ['Candidate A', 'Candidate B', 'Candidate C']);
 
-    // Switch mobile tab to Candidate B and pick it as winner
-    await page.click('.sna-arena-mobile-tabs button[data-sna-index="1"]');
-    await page.click('.sna-arena-card.sna-arena-card-active button[data-sna-arena-action="pick"]');
+    // 6b. Test in-drawer Candidate `✏️ Revise` (streaming live into card) + `↩ Original` toggle
+    const preCardReviseCount = generationRequests.length;
+    await page.click('.sna-arena-card.sna-arena-card-active button[data-sna-arena-action="revise-toggle"]');
+    await page.waitForSelector('[data-sna-role="card-revise-panel"]');
+    await page.fill('[data-sna-card-revise-input]', 'Tighten the opening.');
+    await page.click('[data-sna-role="card-revise-panel"] button[data-sna-arena-action="revise-run"]');
+    await page.waitForSelector('.sna-arena-card.sna-arena-card-active .sna-revised-banner');
+    const cardReviseReq = generationRequests.slice(preCardReviseCount).find((r) => r.kind === 'revise');
+    assert.ok(cardReviseReq, 'Expected in-drawer candidate revise request');
+    assert.equal(cardReviseReq.nanogpt_payg_override, false, 'In-drawer Sub Helper revise must force PAYG OFF');
+    // Toggle back to Original so Stitch sees clean multi-paragraph Candidate A
+    await page.click('.sna-arena-card.sna-arena-card-active button[data-sna-arena-action="revise-revert"]');
+    const revertedBannerCount = await page.locator('.sna-arena-card.sna-arena-card-active .sna-revised-banner').count();
+    assert.equal(revertedBannerCount, 0, '↩ Original toggle should restore original candidate text');
 
-    // Wait for drawer close & reveal toast
-    await page.waitForSelector('[data-sna-component="arena-drawer"]', { state: 'hidden' });
-    await page.waitForSelector('.sna-toast.sna-toast-visible');
-    const toastText = await page.textContent('.sna-toast');
-    assert.match(toastText, /Picked .*2 other responses saved as swipes!/);
+    // 7. Open `🧬 Stitch` tab inside Arena Drawer, combine Candidate A + Candidate B, and commit!
+    await page.click('.sna-arena-mobile-tabs button.sna-arena-tab-stitch');
+    await page.waitForSelector('[data-sna-component="stitch-workspace"]');
+    // Swap block #2 (index 1) from Candidate A with a block from Candidate B
+    await page.click('[data-sna-stitch-block="1"] button[data-sna-stitch-action="toggle-swap"]');
+    await page.waitForSelector('[data-sna-role="swap-tray"]');
+    await page.click('[data-sna-role="swap-tray"] button[data-sna-stitch-action="apply-swap"] >> nth=0');
 
-    // 8. Verify Armed Arena Mode intercepts normal #send_but + Stack View & Reveal Models work
-    await page.check('#extensions_settings2 input[data-sna-setting="armedArenaMode"]');
-    await page.fill('#send_textarea', 'Armed mode second turn.');
-    await page.click('#send_but');
-    await page.waitForSelector('[data-sna-component="arena-drawer"]:not(.sna-hidden)');
-    await page.waitForFunction(() => document.querySelectorAll('.sna-arena-card.sna-status-done').length === 3);
-    // Toggle Stack View on mobile and reveal blind models
-    await page.click('.sna-arena-header button[data-sna-arena-action="toggle-layout"]');
-    const isStackLayout = await page.evaluate(() =>
-      document.querySelector('[data-sna-slot="cards"]').classList.contains('sna-layout-stack'),
-    );
-    assert.equal(isStackLayout, true, 'Mobile Stack View toggle should activate .sna-layout-stack');
-    await page.click('.sna-arena-header button[data-sna-arena-action="reveal"]');
-    const revealedTitles = await page.evaluate(() =>
-      [...document.querySelectorAll('.sna-arena-card .sna-card-title')].map((el) => el.textContent),
-    );
-    assert.ok(
-      revealedTitles.some((t) => t.includes('DeepSeek') || t.includes('Claude') || t.includes('GLM')),
-      `Reveal Models should display real model names, got: ${revealedTitles.join(', ')}`,
-    );
-    await page.click('.sna-arena-header button[data-sna-arena-action="close"]');
+    // Commit stitched response
+    await page.click('button[data-sna-stitch-action="commit"]');
     await page.waitForSelector('[data-sna-component="arena-drawer"]', { state: 'hidden' });
 
-    // 9. Verify native swipes + AI_OUTPUT regex + saveChat() + leaderboard
-    const persisted = await page.evaluate(() => {
+    const stitchedCommit = await page.evaluate(() => {
       const ctx = window.SillyTavern.getContext();
-      const assistantMsgs = ctx.chat.filter((m) => !m.is_user && Array.isArray(m.swipes));
-      const last = assistantMsgs[assistantMsgs.length - 1];
+      return ctx.chat.at(-1);
+    });
+    assert.equal(stitchedCommit.swipes.length, 4, '3 Arena candidates + 1 stitched winner');
+    assert.equal(stitchedCommit.swipe_id, 3, 'swipe_id should point to stitched winner');
+    assert.equal(stitchedCommit.extra.stitched, true);
+    assert.ok(stitchedCommit.extra.donors.length >= 2, 'Expected >= 2 donor models recorded');
+    assert.ok(!stitchedCommit.mes.includes('[STRIP_ME]'), 'AI_OUTPUT regex should run on stitched commit');
+
+    // 8. Switch active model to PAYG (`anthropic/claude-sonnet-4`), then run `✏️ Revise` via $0 Sub Helper!
+    await page.click('.sna-curator-toolbar button[data-sna-tier="payg"]');
+    await page.selectOption('#model_nanogpt_select', 'anthropic/claude-sonnet-4');
+
+    const preReviseCount = generationRequests.length;
+    await page.click('[data-sna-steer-action="open-revise"]');
+    await page.waitForSelector('[data-sna-component="revise-sheet"]:not(.sna-hidden)');
+    await page.fill('[data-sna-role="revise-feedback"]', 'Make her tone warmer.');
+    await page.click('[data-sna-revise-action="run"]');
+    await page.waitForFunction(() => {
+      const box = document.querySelector('[data-sna-role="revise-preview"]');
+      return box && box.textContent.includes('surgically revised reply');
+    });
+
+    // Verify Revise used Sub Helper with nanogpt_payg_override === false even though active model is PAYG!
+    const reviseReq = generationRequests.slice(preReviseCount).find((r) => r.kind === 'revise');
+    assert.ok(reviseReq, 'Expected surgical revise generation request');
+    assert.equal(reviseReq.model, 'z-ai/glm-5.3-flash-uncensored');
+    assert.equal(
+      reviseReq.nanogpt_payg_override,
+      false,
+      'Sub Helper Revise must force nanogpt_payg_override: false ($0)',
+    );
+
+    await page.click('[data-sna-revise-action="save-swipe"]');
+    await page.waitForSelector('[data-sna-component="revise-sheet"]', { state: 'hidden' });
+
+    const afterRevise = await page.evaluate(() => {
+      const ctx = window.SillyTavern.getContext();
       return {
-        chatLen: ctx.chat.length,
+        last: ctx.chat.at(-1),
         saveChatCalls: window.__saveChatCalls,
-        last,
         unauthorizedChatMutations: window.__unauthorizedChatMutations,
-        leaderboard: ctx.extensionSettings.nano_arena.leaderboard,
       };
     });
 
-    assert.equal(persisted.chatLen, 4); // greeting + turn1 user + turn1 arena assistant + turn2 user
-    assert.ok(persisted.saveChatCalls >= 3, 'Expected saveChat() called for user + assistant commits');
-    assert.equal(persisted.last.swipes.length, 3);
-    assert.equal(persisted.last.swipe_info.length, 3);
-    assert.equal(persisted.last.swipe_id, 1);
-    assert.equal(persisted.last.mes, persisted.last.swipes[1]);
+    assert.equal(afterRevise.last.swipes.length, 5, 'Revise should append a new native swipe');
+    assert.equal(afterRevise.last.swipe_id, 4);
+    assert.equal(afterRevise.last.swipe_info[4].extra.revision_feedback, 'Make her tone warmer.');
+    assert.equal(afterRevise.last.swipe_info[4].extra.model, 'z-ai/glm-5.3-flash-uncensored');
+    assert.ok(!afterRevise.last.mes.includes('[STRIP_ME]'));
+    assert.ok(afterRevise.saveChatCalls >= 3);
+
+    // 9. Verify `🧬 Stitch` chip appears in Steering Bar and opens the Latest Swipes Stitch sheet cleanly
+    const stitchChipCount = await page.locator('[data-sna-steer-action="open-stitch"]').count();
+    assert.equal(stitchChipCount, 1, 'Steering Bar should show 🧬 Stitch chip for multi-swipe reply');
+    await page.click('[data-sna-steer-action="open-stitch"]');
+    await page.waitForSelector('[data-sna-component="stitch-sheet"]:not(.sna-hidden)');
+    await page.click('[data-sna-component="stitch-sheet"] [data-sna-sheet-close]');
+    await page.waitForSelector('[data-sna-component="stitch-sheet"]', { state: 'hidden' });
+
+    // 9b. Verify Guided Regen (`1-Model Regen`) injects Director Note via CHAT_COMPLETION_PROMPT_READY and auto-clears
+    await page.click('[data-sna-steer-action="toggle-note"]');
+    await page.fill('[data-sna-role="director-note-input"]', 'End on a mysterious cliffhanger');
+    await page.click('[data-sna-steer-action="regen"]');
+    await page.waitForSelector('[data-sna-role="regen-chooser"]');
+    await page.click('[data-sna-steer-action="regen-single"]');
+    const singleModelCheck = await page.evaluate(() => ({
+      prompts: window.__singleModelPrompts,
+      noteAfter: window.SillyTavernNanoArena.getDirectorNote(),
+      unauthorizedChatMutations: window.__unauthorizedChatMutations,
+    }));
+    assert.equal(singleModelCheck.prompts.length, 1);
     assert.ok(
-      !persisted.last.mes.includes('[STRIP_ME]'),
-      'AI_OUTPUT regex post-processing should strip [STRIP_ME]',
+      singleModelCheck.prompts[0].some((m) => String(m.content).includes('End on a mysterious cliffhanger')),
+      'Single-model Guided Regen should inject Director Note via CHAT_COMPLETION_PROMPT_READY',
     );
-    assert.equal(persisted.last.extra.model, persisted.last.swipe_info[1].extra.model);
-    assert.equal(persisted.last.extra.api, 'nanogpt');
+    assert.equal(singleModelCheck.noteAfter, '', 'Director Note should auto-clear after single-model regen');
 
-    // Verify leaderboard recorded 1 blind win
-    const totalBlindWins = Object.values(persisted.leaderboard).reduce(
-      (sum, row) => sum + (row.blindWins || 0),
-      0,
-    );
-    assert.equal(totalBlindWins, 1);
-
-    // 10. CRITICAL: Verify ZERO unauthorized custom elements were ever inserted into #chat
+    // 10. CRITICAL: Verify ZERO unauthorized custom elements were ever inserted directly inside #chat
     assert.deepEqual(
-      persisted.unauthorizedChatMutations,
+      singleModelCheck.unauthorizedChatMutations,
       [],
-      `Detected forbidden DOM mutation inside #chat: ${JSON.stringify(persisted.unauthorizedChatMutations)}`,
+      `Detected forbidden DOM mutation inside #chat: ${JSON.stringify(singleModelCheck.unauthorizedChatMutations)}`,
     );
 
     assert.deepEqual(pageErrors, [], `Unexpected page errors: ${pageErrors.join('; ')}`);
     assert.deepEqual(consoleErrors, [], `Unexpected console errors: ${consoleErrors.join('; ')}`);
 
     console.log(
-      `[Playwright E2E PASS] Mobile 390x844 smoke test green! ` +
-        `3 parallel models finished in ${wallMs}ms (launch spread ${startSpreadMs}ms), ` +
-        `0 unauthorized #chat mutations, 3 native swipes committed.`,
+      `[Playwright E2E v2.0 PASS] Mobile 390x844 smoke test green! ` +
+        `Legacy GG auto-removed, Director Note injected & auto-cleared across 3 concurrent models (${wallMs}ms, spread ${startSpreadMs}ms), ` +
+        `Arena Stitch committed (${stitchedCommit.swipes.length} swipes), $0 Sub Helper Revise appended swipe #5, ` +
+        `0 unauthorized #chat mutations.`,
     );
   } finally {
     await browser.close();

@@ -4,8 +4,8 @@ agy_*.log
 *.log
 playwright-report/
 test-results/
-SPEC.md
-run_agy.ps1
-BUILD_COMPLETE.json
+SPEC*.md
+run_agy*.ps1
+BUILD_*COMPLETE.json
 .DS_Store
 Thumbs.db

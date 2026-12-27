@@ -89,6 +89,32 @@ export function normalizeSettings(raw) {
     activePresetId,
     arenaPresets: presets,
     leaderboard: normalizeLeaderboard(src.leaderboard),
+    autoRemoveGuidedGenerations:
+      typeof src.autoRemoveGuidedGenerations === 'boolean'
+        ? src.autoRemoveGuidedGenerations
+        : DEFAULT_SETTINGS.autoRemoveGuidedGenerations,
+    guidedGenerationsRemoved:
+      typeof src.guidedGenerationsRemoved === 'boolean'
+        ? src.guidedGenerationsRemoved
+        : DEFAULT_SETTINGS.guidedGenerationsRemoved,
+    reviseModelMode: src.reviseModelMode === 'active' ? 'active' : 'sub_helper',
+    reviseHelperModelId:
+      typeof src.reviseHelperModelId === 'string' && src.reviseHelperModelId.trim()
+        ? src.reviseHelperModelId.trim()
+        : DEFAULT_SETTINGS.reviseHelperModelId,
+    showSteeringBar:
+      typeof src.showSteeringBar === 'boolean'
+        ? src.showSteeringBar
+        : DEFAULT_SETTINGS.showSteeringBar,
+    directorNoteRole: src.directorNoteRole === 'user' ? 'user' : 'system',
+    directorNoteDepth:
+      Number.isInteger(src.directorNoteDepth) && src.directorNoteDepth >= 0
+        ? src.directorNoteDepth
+        : DEFAULT_SETTINGS.directorNoteDepth,
+    expandPov: ['1st', '2nd', '3rd'].includes(src.expandPov)
+      ? src.expandPov
+      : DEFAULT_SETTINGS.expandPov,
+    expandModelMode: src.expandModelMode === 'active' ? 'active' : 'sub_helper',
   };
 }
 

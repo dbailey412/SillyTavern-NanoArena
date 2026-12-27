@@ -1,6 +1,14 @@
 import { computeCatalogCounts } from './catalog.js';
-import { MIN_ARENA_MODELS } from './constants.js';
+import { DEFAULT_REVISE_HELPER_MODEL_ID, MIN_ARENA_MODELS } from './constants.js';
 import { saveExtensionSettings } from './settings.js';
+
+function escapeHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
 
 export function createSettingsUiController({
   getState,
@@ -8,10 +16,12 @@ export function createSettingsUiController({
   onOpenCurator,
   onLaunchArena,
   onRefreshCatalog,
+  onOpenRevise,
+  onOpenStitch,
+  onRemoveLegacyGuidedGenerations,
   doc = globalThis.document,
 }) {
   let settingsPanelEl = null;
-  let menuItemEl = null;
   let sendBarBtnEl = null;
   let interceptionBound = false;
 
@@ -31,7 +41,7 @@ export function createSettingsUiController({
     settingsPanelEl.setAttribute('data-sna-component', 'settings-panel');
     settingsPanelEl.innerHTML = `
       <div class="inline-drawer-toggle inline-drawer-header sna-drawer-header">
-        <b>⚔️ NanoGPT Curator &amp; Arena</b>
+        <b>⚔️ NanoGPT Curator &amp; Arena v2.0</b>
         <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
       </div>
       <div class="inline-drawer-content sna-drawer-content" data-sna-slot="settings-content"></div>
@@ -52,17 +62,29 @@ export function createSettingsUiController({
       else if (action === 'open-leaderboard') onOpenCurator?.('leaderboard');
       else if (action === 'launch-arena') onLaunchArena?.();
       else if (action === 'refresh-catalog') onRefreshCatalog?.();
+      else if (action === 'open-revise') onOpenRevise?.();
+      else if (action === 'open-stitch') onOpenStitch?.();
+      else if (action === 'remove-legacy-gg') onRemoveLegacyGuidedGenerations?.(true);
     });
 
     settingsPanelEl.addEventListener('change', (event) => {
-      const input = event.target.closest('input[data-sna-setting]');
+      const input = event.target.closest('[data-sna-setting]');
       if (!input) return;
       const { settings, context } = getState();
       const key = input.dataset.snaSetting;
-      if (key in settings.smartFilters) {
-        settings.smartFilters[key] = Boolean(input.checked);
+      if (input.type === 'checkbox') {
+        if (key in settings.smartFilters) {
+          settings.smartFilters[key] = Boolean(input.checked);
+        } else {
+          settings[key] = Boolean(input.checked);
+        }
       } else {
-        settings[key] = Boolean(input.checked);
+        const val = String(input.value || '').trim();
+        if (key === 'reviseModelMode') {
+          settings.reviseModelMode = val === 'active' ? 'active' : 'sub_helper';
+        } else if (key === 'reviseHelperModelId' && val) {
+          settings.reviseHelperModelId = val;
+        }
       }
       saveExtensionSettings(context);
       onSettingsChanged?.();
@@ -80,6 +102,8 @@ export function createSettingsUiController({
     const { catalogModels, settings } = getState();
     const counts = computeCatalogCounts(catalogModels, settings);
     const lineupCount = settings.arenaModels?.length || 0;
+    const subModels = (catalogModels || []).filter((m) => m.tier === 'sub').slice(0, 80);
+    const helperId = settings.reviseHelperModelId || DEFAULT_REVISE_HELPER_MODEL_ID;
 
     slot.innerHTML = `
       <div class="sna-settings-summary">
@@ -91,6 +115,8 @@ export function createSettingsUiController({
       <div class="sna-settings-actions">
         <button type="button" class="sna-btn sna-btn-primary" data-sna-settings-action="open-curator">⚙ Open Curator &amp; Lineup</button>
         <button type="button" class="sna-btn" data-sna-settings-action="launch-arena" ${lineupCount < MIN_ARENA_MODELS ? 'disabled' : ''}>⚔️ Run Parallel Arena</button>
+        <button type="button" class="sna-btn sna-btn-ghost" data-sna-settings-action="open-revise">✏️ Revise Last</button>
+        <button type="button" class="sna-btn sna-btn-ghost" data-sna-settings-action="open-stitch">🧬 Stitch Swipes</button>
         <button type="button" class="sna-btn sna-btn-ghost" data-sna-settings-action="open-leaderboard">🏆 Leaderboard</button>
         <button type="button" class="sna-btn sna-btn-ghost" data-sna-settings-action="refresh-catalog">↻ Refresh</button>
       </div>
@@ -113,6 +139,10 @@ export function createSettingsUiController({
           <span>Show compact ⚔️ Arena button in chat send bar</span>
         </label>
         <label class="sna-check-row">
+          <input type="checkbox" data-sna-setting="showSteeringBar" ${settings.showSteeringBar ? 'checked' : ''} />
+          <span>Show compact Composer Steering Bar (Note, Regen, Expand, Silent)</span>
+        </label>
+        <label class="sna-check-row">
           <input type="checkbox" data-sna-setting="armedArenaMode" ${settings.armedArenaMode ? 'checked' : ''} />
           <span>Armed Arena Mode (normal Send button runs Parallel Arena)</span>
         </label>
@@ -120,6 +150,40 @@ export function createSettingsUiController({
           <input type="checkbox" data-sna-setting="blindMode" ${settings.blindMode ? 'checked' : ''} />
           <span>Blind Taste-Test Mode (hide model names until picked or revealed)</span>
         </label>
+        <label class="sna-check-row">
+          <input type="checkbox" data-sna-setting="autoRemoveGuidedGenerations" ${settings.autoRemoveGuidedGenerations ? 'checked' : ''} />
+          <span>Auto-remove legacy GuidedGenerations-Extension on startup</span>
+        </label>
+      </div>
+
+      <div class="sna-settings-helper-box">
+        <div class="sna-settings-helper-row">
+          <label class="sna-muted" for="sna_settings_revise_mode">Revise / Expand Model:</label>
+          <select id="sna_settings_revise_mode" class="sna-select-compact" data-sna-setting="reviseModelMode">
+            <option value="sub_helper" ${settings.reviseModelMode === 'sub_helper' ? 'selected' : ''}>🟢 Sub Helper ($0 PAYG off)</option>
+            <option value="active" ${settings.reviseModelMode === 'active' ? 'selected' : ''}>Active Chat Model</option>
+          </select>
+        </div>
+        <div class="sna-settings-helper-row">
+          <label class="sna-muted" for="sna_settings_helper_model">Sub Helper Model ID:</label>
+          <input
+            id="sna_settings_helper_model"
+            type="text"
+            class="sna-search-input sna-settings-helper-input"
+            list="sna_settings_sub_datalist"
+            data-sna-setting="reviseHelperModelId"
+            value="${escapeHtml(helperId)}"
+          />
+          <datalist id="sna_settings_sub_datalist">
+            ${subModels.map((m) => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.name)}</option>`).join('')}
+          </datalist>
+        </div>
+        <div class="sna-settings-legacy-row">
+          <button type="button" class="sna-btn sna-btn-sm sna-btn-ghost" data-sna-settings-action="remove-legacy-gg">
+            🗑 Remove Legacy GuidedGenerations
+          </button>
+          <span class="sna-muted">${settings.guidedGenerationsRemoved ? 'Cleanup completed' : 'Pending check'}</span>
+        </div>
       </div>
     `;
   }
@@ -127,18 +191,38 @@ export function createSettingsUiController({
   function mountExtensionsMenuItem() {
     const menu = doc?.getElementById?.('extensionsMenu');
     if (!menu) return;
-    if (menu.querySelector('[data-sna-component="menu-item"]')) return;
 
-    menuItemEl = doc.createElement('div');
-    menuItemEl.className = 'list-group-item flex-container flexGap5 interactable sna-menu-item';
-    menuItemEl.setAttribute('data-sna-component', 'menu-item');
-    menuItemEl.setAttribute('tabindex', '0');
-    menuItemEl.innerHTML = `<span>⚔️ Parallel Arena / NanoGPT Curator</span>`;
-    menuItemEl.addEventListener('click', (event) => {
-      event.preventDefault();
-      onOpenCurator?.();
-    });
-    menu.appendChild(menuItemEl);
+    const items = [
+      {
+        comp: 'menu-item',
+        label: '⚔️ Parallel Arena / NanoGPT Curator',
+        handler: () => onOpenCurator?.(),
+      },
+      {
+        comp: 'menu-item-revise',
+        label: '✏️ Revise Last Reply',
+        handler: () => onOpenRevise?.(),
+      },
+      {
+        comp: 'menu-item-stitch',
+        label: '🧬 Stitch Latest Swipes',
+        handler: () => onOpenStitch?.(),
+      },
+    ];
+
+    for (const item of items) {
+      if (menu.querySelector(`[data-sna-component="${item.comp}"]`)) continue;
+      const el = doc.createElement('div');
+      el.className = 'list-group-item flex-container flexGap5 interactable sna-menu-item';
+      el.setAttribute('data-sna-component', item.comp);
+      el.setAttribute('tabindex', '0');
+      el.innerHTML = `<span>${item.label}</span>`;
+      el.addEventListener('click', (event) => {
+        event.preventDefault();
+        item.handler();
+      });
+      menu.appendChild(el);
+    }
   }
 
   function mountSendBarButton() {
