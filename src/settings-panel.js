@@ -37,7 +37,6 @@ export function createSettingsUiController({
   onRefreshCatalog,
   onOpenRevise,
   onOpenStitch,
-  onRemoveLegacyGuidedGenerations,
   onSelfUpdate,
   onHealPresetAutoGuard,
   doc = globalThis.document,
@@ -85,7 +84,6 @@ export function createSettingsUiController({
       else if (action === 'refresh-catalog') onRefreshCatalog?.();
       else if (action === 'open-revise') onOpenRevise?.();
       else if (action === 'open-stitch') onOpenStitch?.();
-      else if (action === 'remove-legacy-gg') onRemoveLegacyGuidedGenerations?.(true);
       else if (action === 'self-update') onSelfUpdate?.();
       else if (action === 'heal-preset-auto-guard') onHealPresetAutoGuard?.(true);
       else if (action === 'settings-add-same') {
@@ -281,10 +279,6 @@ export function createSettingsUiController({
           <span>Switch active TauriTavern preset to Arena winner automatically</span>
         </label>
         <label class="sna-check-row">
-          <input type="checkbox" data-sna-setting="autoRemoveGuidedGenerations" ${settings.autoRemoveGuidedGenerations ? 'checked' : ''} />
-          <span>Auto-remove legacy GuidedGenerations-Extension on startup</span>
-        </label>
-        <label class="sna-check-row">
           <input type="checkbox" data-sna-setting="autoHealPresetAutoGuard" ${settings.autoHealPresetAutoGuard !== false ? 'checked' : ''} />
           <span>Auto-repair Preset-Auto-Guard Git link on startup (fixes 'Update all')</span>
         </label>
@@ -334,12 +328,6 @@ export function createSettingsUiController({
             data-sna-settings-action="heal-preset-auto-guard"
           >🔧 Repair Preset-Auto-Guard Git Link</button>
           <span class="sna-muted">${settings.presetAutoGuardGitHealed ? 'Git linked' : 'Pending check'}</span>
-        </div>
-        <div class="sna-settings-legacy-row">
-          <button type="button" class="sna-btn sna-btn-sm sna-btn-ghost" data-sna-settings-action="remove-legacy-gg">
-            🗑 Remove Legacy GuidedGenerations
-          </button>
-          <span class="sna-muted">${settings.guidedGenerationsRemoved ? 'Cleanup completed' : 'Pending check'}</span>
         </div>
       </div>
     `;

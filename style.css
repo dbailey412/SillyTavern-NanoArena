@@ -191,6 +191,8 @@
   font-size: 11px;
   font-weight: 700;
   line-height: 1.4;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .sna-badge-sub {
@@ -225,6 +227,8 @@
   font-size: 11px;
   background: rgba(255, 255, 255, 0.08);
   color: #cbd5e1;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .sna-muted {
@@ -302,7 +306,7 @@
 .sna-modal-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 9999;
+  z-index: 30100;
   display: flex;
   align-items: stretch;
   justify-content: center;
@@ -329,9 +333,79 @@
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 12px;
+  padding: 10px 12px;
   background: #141b2b;
   border-bottom: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+.sna-modal-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  display: flex;
+  flex-direction: column;
+}
+
+.sna-arena-bar-wrap {
+  padding: 10px 12px 6px;
+  background: #141b2b;
+}
+
+.sna-sticky-controls {
+  position: sticky;
+  top: 0;
+  z-index: 6;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 12px;
+  background: rgba(20, 27, 43, 0.96);
+  backdrop-filter: blur(6px);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+.sna-toggles-wrap {
+  padding: 8px 12px 4px;
+  background: #111726;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.sna-search-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.sna-sticky-run-btn {
+  flex: 0 0 auto;
+  min-height: 44px;
+  padding: 0 11px;
+}
+
+.sna-lineup-collapse-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 36px;
+  padding: 4px 8px;
+  border-radius: 8px;
+  border: 1px solid rgba(196, 181, 253, 0.28);
+  background: rgba(15, 23, 42, 0.48);
+  color: #f8fafc;
+  font-size: 13px;
+  cursor: pointer;
+  touch-action: manipulation;
+  white-space: nowrap;
+}
+
+.sna-lineup-collapse-btn:hover {
+  background: rgba(124, 58, 237, 0.24);
+}
+
+.sna-collapse-chevron {
+  font-size: 12px;
+  color: #c4b5fd;
 }
 
 .sna-modal-title-row {
@@ -484,9 +558,7 @@
 }
 
 .sna-modal-body {
-  flex: 1 1 auto;
-  overflow-y: auto;
-  -webkit-overflow-scrolling: touch;
+  flex: 1 0 auto;
   padding: 10px 12px 24px;
 }
 
@@ -605,7 +677,7 @@
 .sna-arena-drawer {
   position: fixed;
   inset: 0;
-  z-index: 10000;
+  z-index: 30110;
   display: flex;
   flex-direction: column;
   background: #0b0f19;
@@ -636,6 +708,7 @@
 .sna-arena-header-left,
 .sna-arena-header-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
 }
@@ -652,16 +725,24 @@
 .sna-arena-mobile-tabs {
   flex: 0 0 auto;
   display: flex;
+  align-items: center;
   gap: 6px;
   padding: 8px 10px;
   background: #0f1524;
   border-bottom: 1px solid rgba(255, 255, 255, 0.1);
   overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+}
+
+.sna-arena-mobile-tabs::-webkit-scrollbar {
+  display: none;
 }
 
 .sna-arena-tab {
-  flex: 1 1 0;
-  min-width: 72px;
+  flex: 0 0 auto;
+  min-width: 64px;
+  max-width: 145px;
   min-height: 44px;
   padding: 0 10px;
   border-radius: 10px;
@@ -672,6 +753,13 @@
   font-weight: 700;
   cursor: pointer;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  box-sizing: border-box;
+}
+
+.sna-arena-tab-stitch {
+  max-width: none;
 }
 
 .sna-arena-tab-active {
@@ -784,6 +872,22 @@
   font-style: italic;
 }
 
+.sna-rp-content {
+  overflow-wrap: break-word;
+  word-break: break-word;
+}
+
+.sna-rp-content details,
+.sna-rp-content img,
+.sna-rp-content table {
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.sna-rp-content q {
+  color: var(--SmartThemeQuoteColor, #93c5fd);
+}
+
 .sna-reasoning-box {
   margin-bottom: 10px;
   padding: 8px 10px;
@@ -838,7 +942,7 @@
   left: 50%;
   bottom: 24px;
   transform: translateX(-50%) translateY(20px);
-  z-index: 10050;
+  z-index: 30150;
   max-width: calc(100vw - 24px);
   padding: 10px 16px;
   border-radius: 12px;
@@ -1045,7 +1149,7 @@
 .sna-sheet-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 10010;
+  z-index: 30120;
   display: flex;
   align-items: stretch;
   justify-content: center;

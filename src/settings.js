@@ -285,14 +285,6 @@ export function normalizeSettings(raw) {
     arenaPresets: presets,
     leaderboard: normalizeLeaderboard(src.leaderboard),
     comboLeaderboard: normalizeComboLeaderboard(src.comboLeaderboard),
-    autoRemoveGuidedGenerations:
-      typeof src.autoRemoveGuidedGenerations === 'boolean'
-        ? src.autoRemoveGuidedGenerations
-        : DEFAULT_SETTINGS.autoRemoveGuidedGenerations,
-    guidedGenerationsRemoved:
-      typeof src.guidedGenerationsRemoved === 'boolean'
-        ? src.guidedGenerationsRemoved
-        : DEFAULT_SETTINGS.guidedGenerationsRemoved,
     reviseModelMode: src.reviseModelMode === 'active' ? 'active' : 'sub_helper',
     reviseHelperModelId:
       typeof src.reviseHelperModelId === 'string' && src.reviseHelperModelId.trim()

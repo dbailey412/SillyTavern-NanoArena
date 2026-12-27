@@ -52,6 +52,7 @@ export function createCuratorModalController({
   let activeTab = 'all'; // 'all' | 'sub' | 'payg' | 'favorites' | 'hidden' | 'leaderboard'
   let searchQuery = '';
   let showHiddenInSearch = false;
+  let lineupCollapsed = false;
 
   // Quick "🎭 Preset Arena (1 Model × N Presets)" builder state
   let presetBuilderOpen = false;
@@ -70,7 +71,7 @@ export function createCuratorModalController({
 
     backdropEl.innerHTML = `
       <div class="sna-modal-sheet">
-        <header class="sna-modal-header">
+        <header class="sna-modal-header sna-modal-top-bar">
           <div class="sna-modal-title-row">
             <h2 class="sna-modal-title">NanoGPT Curator &amp; Arena <span class="sna-version-badge">v${EXTENSION_VERSION}</span></h2>
             <div class="sna-modal-header-actions">
@@ -79,25 +80,40 @@ export function createCuratorModalController({
               <button type="button" class="sna-btn sna-btn-icon" data-sna-modal-action="close" aria-label="Close Curator">✕</button>
             </div>
           </div>
-
-          <div class="sna-arena-bar" data-sna-slot="arena-bar"></div>
-
-          <div class="sna-search-row">
-            <input
-              type="search"
-              class="sna-search-input"
-              placeholder="Search 600+ models by name, provider, or tag…"
-              data-sna-role="search"
-              autocomplete="off"
-            />
-          </div>
-
-          <div class="sna-tabs-row" data-sna-slot="tabs" role="tablist"></div>
-
-          <div class="sna-toggles-row" data-sna-slot="toggles"></div>
         </header>
 
-        <div class="sna-modal-body" data-sna-slot="list"></div>
+        <div class="sna-modal-scroll" data-sna-role="modal-scroll">
+          <div class="sna-arena-bar-wrap">
+            <div class="sna-arena-bar" data-sna-slot="arena-bar"></div>
+          </div>
+
+          <div class="sna-sticky-controls" data-sna-role="sticky-controls">
+            <div class="sna-search-row">
+              <input
+                type="search"
+                class="sna-search-input"
+                placeholder="Search 600+ models by name, provider, or tag…"
+                data-sna-role="search"
+                autocomplete="off"
+              />
+              <button
+                type="button"
+                class="sna-btn sna-btn-primary sna-btn-xs sna-sticky-run-btn sna-hidden"
+                data-sna-modal-action="arena-launch-sticky"
+                data-sna-role="sticky-arena-pill"
+                title="Launch Parallel Arena"
+              >⚔️ Run</button>
+            </div>
+
+            <div class="sna-tabs-row" data-sna-slot="tabs" role="tablist"></div>
+          </div>
+
+          <div class="sna-toggles-wrap">
+            <div class="sna-toggles-row" data-sna-slot="toggles"></div>
+          </div>
+
+          <div class="sna-modal-body" data-sna-slot="list"></div>
+        </div>
       </div>
     `;
 
@@ -311,7 +327,16 @@ export function createCuratorModalController({
       renderAll();
       return;
     }
+    if (action === 'toggle-lineup-collapse') {
+      lineupCollapsed = !lineupCollapsed;
+      if (lineupCollapsed) {
+        presetBuilderOpen = false;
+      }
+      renderArenaBar();
+      return;
+    }
     if (action === 'toggle-preset-builder') {
+      if (lineupCollapsed) lineupCollapsed = false;
       presetBuilderOpen = !presetBuilderOpen;
       if (presetBuilderOpen) initPresetBuilderDefaults();
       renderArenaBar();
@@ -338,7 +363,7 @@ export function createCuratorModalController({
       }
       return;
     }
-    if (action === 'arena-launch') {
+    if (action === 'arena-launch' || action === 'arena-launch-sticky') {
       close();
       onLaunchArena?.();
       return;
@@ -530,10 +555,32 @@ export function createCuratorModalController({
       `
       : '';
 
+    const stickyRunBtn = backdropEl.querySelector('[data-sna-role="sticky-arena-pill"]');
+    if (stickyRunBtn) {
+      stickyRunBtn.classList.toggle('sna-hidden', !canLaunch);
+      stickyRunBtn.disabled = !canLaunch;
+      stickyRunBtn.textContent = `⚔️ ${slots.length}/${MAX_ARENA_MODELS} · Run`;
+    }
+
+    slot.classList.toggle('sna-arena-bar-collapsed', lineupCollapsed);
+
     slot.innerHTML = `
       <div class="sna-arena-bar-top">
         <div class="sna-arena-bar-label">
-          <strong>⚔️ Arena Lineup (${slots.length}/${MAX_ARENA_MODELS})</strong>
+          <button
+            type="button"
+            class="sna-lineup-collapse-btn"
+            data-sna-modal-action="toggle-lineup-collapse"
+            aria-expanded="${lineupCollapsed ? 'false' : 'true'}"
+            title="${lineupCollapsed ? 'Expand Arena Lineup' : 'Collapse Arena Lineup'}"
+          >
+            <span class="sna-collapse-chevron">${lineupCollapsed ? '▸' : '▾'}</span>
+            <strong>⚔️ Arena Lineup (${slots.length}/${MAX_ARENA_MODELS})</strong>
+          </button>
+          ${
+            lineupCollapsed
+              ? ''
+              : `
           <select class="sna-select-compact" data-sna-role="preset-select" aria-label="Arena lineup preset">
             ${settings.arenaPresets
               .map((p) => {
@@ -560,8 +607,14 @@ export function createCuratorModalController({
             data-sna-modal-action="build-sampler-arena"
             title="Populate 3 coupled sampler profiles (Grounded, Baseline, Expressive) on active model &amp; preset"
           >🎲 Sampler Arena</button>
+          `
+          }
         </div>
         <div class="sna-arena-bar-controls">
+          ${
+            lineupCollapsed
+              ? ''
+              : `
           <select
             class="sna-select-compact sna-spice-select"
             data-sna-role="spice-mode-select"
@@ -572,6 +625,8 @@ export function createCuratorModalController({
             <option value="subtle" ${normalizeSamplerSpiceMode(settings.samplerSpiceMode) === 'subtle' ? 'selected' : ''}>🎲 Subtle (±10%)</option>
             <option value="wildcard" ${normalizeSamplerSpiceMode(settings.samplerSpiceMode) === 'wildcard' ? 'selected' : ''}>🎲 Wildcard</option>
           </select>
+          `
+          }
           <label class="sna-chip-check">
             <input type="checkbox" data-sna-toggle="blindMode" ${settings.blindMode ? 'checked' : ''} />
             <span>🙈 Blind</span>
@@ -585,9 +640,9 @@ export function createCuratorModalController({
         </div>
       </div>
 
-      ${presetBuilderHtml}
+      ${lineupCollapsed ? '' : presetBuilderHtml}
 
-      <div class="sna-arena-slots-list" data-sna-role="arena-slots-list">
+      <div class="sna-arena-slots-list ${lineupCollapsed ? 'sna-hidden' : ''}" data-sna-role="arena-slots-list">
         ${
           slots.length === 0
             ? `<span class="sna-muted">Tap <strong>+ Arena</strong> on 2–4 models below, or tap <strong>🎭 Preset Arena</strong> / <strong>🎲 Sampler Arena</strong>.</span>`
@@ -650,8 +705,8 @@ export function createCuratorModalController({
         }
       </div>
 
-      ${warningsHtml}
-      ${displayRegexInfoHtml}
+      ${lineupCollapsed ? '' : warningsHtml}
+      ${lineupCollapsed ? '' : displayRegexInfoHtml}
     `;
   }
 

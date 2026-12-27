@@ -1,6 +1,6 @@
 export const EXTENSION_NAME = 'nano_arena';
 export const EXTENSION_DISPLAY_NAME = 'NanoGPT Curator & Arena';
-export const EXTENSION_VERSION = '2.2.0';
+export const EXTENSION_VERSION = '2.2.1';
 
 export const NANOGPT_SUB_URL = 'https://nano-gpt.com/api/subscription/v1/models';
 export const NANOGPT_DETAILED_URL = 'https://nano-gpt.com/api/v1/models?detailed=true';
@@ -48,8 +48,6 @@ export const DEFAULT_SETTINGS = Object.freeze({
   leaderboard: {}, // { [modelId]: { wins, appearances, blindWins, lastWinAt, lastWinningPreset } }
   comboLeaderboard: {}, // { [`${modelId}::${presetName}`]: { modelId, presetName, wins, appearances, blindWins, lastWinAt } }
   // v2.0.0 additions
-  autoRemoveGuidedGenerations: true,
-  guidedGenerationsRemoved: false,
   reviseModelMode: 'sub_helper', // 'active' | 'sub_helper'
   reviseHelperModelId: DEFAULT_REVISE_HELPER_MODEL_ID,
   showSteeringBar: true,

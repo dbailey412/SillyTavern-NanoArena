@@ -62,9 +62,15 @@ export function getModelKeyForSource(source) {
 }
 
 export function countWords(text) {
-  const trimmed = String(text || '').trim();
-  if (!trimmed) return 0;
-  return trimmed.split(/\s+/).length;
+  const cleaned = String(text || '')
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<svg\b[^>]*>[\s\S]*?<\/svg>/gi, ' ')
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .trim();
+  if (!cleaned) return 0;
+  return cleaned.split(/\s+/).length;
 }
 
 /**

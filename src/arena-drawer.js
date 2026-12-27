@@ -20,24 +20,196 @@ function escapeHtml(str) {
     .replace(/"/g, '&quot;');
 }
 
+const RICH_HTML_TAG_RE = /<\/?[a-zA-Z][a-zA-Z0-9:-]*(?:\s[^<>]*)?>/;
+
+const PURIFY_CONFIG = {
+  FORCE_BODY: true,
+  ADD_TAGS: [
+    'style',
+    'details',
+    'summary',
+    'svg',
+    'path',
+    'ellipse',
+    'circle',
+    'rect',
+    'line',
+    'polyline',
+    'polygon',
+    'g',
+    'defs',
+    'linearGradient',
+    'radialGradient',
+    'stop',
+    'clipPath',
+    'mask',
+    'use',
+    'text',
+    'tspan',
+    'q',
+  ],
+  ADD_ATTR: [
+    'open',
+    'target',
+    'viewBox',
+    'fill',
+    'fill-opacity',
+    'fill-rule',
+    'stroke',
+    'stroke-width',
+    'stroke-linecap',
+    'stroke-linejoin',
+    'stroke-dasharray',
+    'stroke-dashoffset',
+    'stroke-opacity',
+    'd',
+    'cx',
+    'cy',
+    'r',
+    'rx',
+    'ry',
+    'x',
+    'y',
+    'x1',
+    'y1',
+    'x2',
+    'y2',
+    'points',
+    'width',
+    'height',
+    'opacity',
+    'transform',
+    'offset',
+    'stop-color',
+    'stop-opacity',
+    'gradientUnits',
+    'gradientTransform',
+    'clip-path',
+    'mask',
+    'preserveAspectRatio',
+    'aria-hidden',
+    'aria-label',
+    'role',
+    'markdown',
+  ],
+};
+
 /**
- * Lightweight, safe RP response formatter for Arena comparison cards:
- * formats paragraphs, quoted dialogue, bold (**text**), and italics (*text*).
+ * Sanitize rich HTML preview output (preserving preset `<style>`, `<details>`, `<summary>`,
+ * `<svg>`, and `data-*` HUD attributes while stripping `<script>`, `<iframe>`, `on*=` handlers,
+ * and `javascript:` URLs even when `DOMPurify` is absent in unit tests).
+ */
+export function sanitizeRichPreviewHtml(html) {
+  let cleaned = String(html ?? '')
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '')
+    .replace(/<iframe\b[^>]*>[\s\S]*?<\/iframe>/gi, '')
+    .replace(/<object\b[^>]*>[\s\S]*?<\/object>/gi, '')
+    .replace(/<embed\b[^>]*>/gi, '')
+    .replace(/\son[a-z0-9_-]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
+    .replace(
+      /\s(href|src|xlink:href)\s*=\s*(?:"\s*javascript:[^"]*"|'\s*javascript:[^']*'|javascript:[^\s>]+)/gi,
+      '',
+    );
+
+  if (typeof globalThis.DOMPurify?.sanitize === 'function') {
+    try {
+      cleaned = globalThis.DOMPurify.sanitize(cleaned, PURIFY_CONFIG);
+    } catch {
+      // Fallback regex sanitizer above already stripped executable constructs
+    }
+  }
+  return cleaned;
+}
+
+function formatInlineMarkdownChunk(escaped) {
+  return escaped
+    .replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
+    .replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, '$1<em class="sna-rp-em">$2</em>')
+    .replace(/&quot;([^&\n]+?)&quot;/g, '<q class="sna-rp-quote">&quot;$1&quot;</q>')
+    .replace(/“([^”\n]+?)”/g, '<q class="sna-rp-quote">“$1”</q>');
+}
+
+/**
+ * HTML-aware RP response formatter for Arena comparison cards:
+ * - Plain prose: formats paragraphs, quoted dialogue, bold (**text**), and italics (*text*).
+ * - Regex/HUD HTML (`DEUS EX MACHINA V5`, Nemo, Sola, etc.): preserves `<style>`, `<svg>`,
+ *   `<details>`, and HTML tag attributes untouched while formatting Markdown and quotes
+ *   inside prose text nodes, then sanitizes via `sanitizeRichPreviewHtml`.
  */
 export function formatRpHtml(rawText) {
   if (!rawText) return '';
-  const escaped = escapeHtml(rawText);
-  const paragraphs = escaped.split(/\n{2,}/);
-  return paragraphs
-    .map((para) => {
-      let html = para
-        .replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
-        .replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, '$1<em class="sna-rp-em">$2</em>')
-        .replace(/&quot;([^&\n]+?)&quot;/g, '<q class="sna-rp-quote">&quot;$1&quot;</q>')
-        .replace(/\n/g, '<br>');
-      return `<p class="sna-rp-p">${html}</p>`;
-    })
-    .join('');
+  const source = String(rawText);
+
+  if (!RICH_HTML_TAG_RE.test(source)) {
+    const escaped = escapeHtml(source);
+    const paragraphs = escaped.split(/\n{2,}/);
+    return paragraphs
+      .map((para) => {
+        const html = formatInlineMarkdownChunk(para).replace(/\n/g, '<br>');
+        return `<p class="sna-rp-p">${html}</p>`;
+      })
+      .join('');
+  }
+
+  // Strip dangerous executable blocks before placeholder extraction
+  let working = source
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '')
+    .replace(/<iframe\b[^>]*>[\s\S]*?<\/iframe>/gi, '')
+    .replace(/<object\b[^>]*>[\s\S]*?<\/object>/gi, '')
+    .replace(/<embed\b[^>]*>/gi, '');
+
+  const protectedBlocks = [];
+  const stashBlock = (match) => {
+    const idx = protectedBlocks.length;
+    protectedBlocks.push(match);
+    return `\uE000SNA${idx}\uE001`;
+  };
+
+  // Protect raw CSS, SVG, pre/code, and comments from Markdown/quote mutations
+  working = working
+    .replace(/<!--[\s\S]*?-->/g, stashBlock)
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, stashBlock)
+    .replace(/<svg\b[^>]*>[\s\S]*?<\/svg>/gi, stashBlock)
+    .replace(/<pre\b[^>]*>[\s\S]*?<\/pre>/gi, stashBlock)
+    .replace(/<code\b[^>]*>[\s\S]*?<\/code>/gi, stashBlock);
+
+  const tokens = working.split(/(<[^>]+>|\uE000SNA\d+\uE001)/g);
+  const blockCloseRe =
+    /^<\/(?:details|summary|div|section|article|aside|header|footer|table|thead|tbody|tr|td|th|ul|ol|li|blockquote|p|h[1-6])>$/i;
+  let prevWasBlockOrStyle = true;
+
+  const formattedTokens = tokens.map((tok) => {
+    if (!tok) return '';
+    if (/^\uE000SNA\d+\uE001$/.test(tok)) {
+      prevWasBlockOrStyle = true;
+      return tok;
+    }
+    if (tok.startsWith('<') && tok.endsWith('>')) {
+      prevWasBlockOrStyle = blockCloseRe.test(tok) || /^<(?:details|div|section|p|ul|ol|table|blockquote)\b/i.test(tok);
+      return tok;
+    }
+
+    if (!/\S/.test(tok)) {
+      return prevWasBlockOrStyle ? '' : ' ';
+    }
+
+    let textChunk = tok;
+    if (prevWasBlockOrStyle) {
+      textChunk = textChunk.replace(/^\s*\n+/, '');
+    }
+    prevWasBlockOrStyle = false;
+
+    const escaped = escapeHtml(textChunk);
+    return formatInlineMarkdownChunk(escaped)
+      .replace(/\n{2,}/g, '<br><br>')
+      .replace(/\n/g, '<br>');
+  });
+
+  const rehydrated = formattedTokens
+    .join('')
+    .replace(/\uE000SNA(\d+)\uE001/g, (_, idxStr) => protectedBlocks[Number(idxStr)] || '');
+
+  return sanitizeRichPreviewHtml(rehydrated);
 }
 
 /**
@@ -95,8 +267,12 @@ export function getCandidateDisplayMeta(cand, isBlindMasked) {
   };
 }
 
-function getCandidatePreviewText(cand) {
+function getCandidatePreviewText(cand, context = null) {
   if (!cand?.content) return '';
+  const substituteParams =
+    typeof context?.substituteParams === 'function'
+      ? (str) => context.substituteParams(str)
+      : null;
   if (
     cand.presetObj &&
     Array.isArray(cand.presetObj?.extensions?.regex_scripts) &&
@@ -105,9 +281,45 @@ function getCandidatePreviewText(cand) {
     return applyPresetOutputRegexes(cand.content, {
       presetObj: cand.presetObj,
       forDisplayOnly: true,
+      depth: 0,
+      substituteParams,
     });
   }
   return cand.content;
+}
+
+/**
+ * Render chat-accurate rich HTML preview for an Arena candidate card:
+ * - Active-preset completed cards route through TauriTavern / SillyTavern's native
+ *   `context.messageFormatting()` + sanitizer when available.
+ * - Custom-preset slots (or streaming deltas / standalone hosts) apply scoped preset
+ *   output regexes followed by HTML-safe Markdown + sanitizer.
+ */
+export function renderCandidatePreviewHtml(cand, context = null) {
+  if (!cand?.content) return '';
+
+  if (
+    !cand.usesCustomPreset &&
+    cand.status !== 'streaming' &&
+    typeof context?.messageFormatting === 'function'
+  ) {
+    try {
+      const formatted = context.messageFormatting(
+        cand.content,
+        context?.name2 || '',
+        false,
+        false,
+      );
+      if (typeof formatted === 'string' && formatted.trim()) {
+        return sanitizeRichPreviewHtml(formatted);
+      }
+    } catch {
+      // Fall back cleanly to scoped regex + HTML-safe rich formatter
+    }
+  }
+
+  const previewText = getCandidatePreviewText(cand, context);
+  return formatRpHtml(previewText);
 }
 
 export function createArenaDrawerController({
@@ -359,11 +571,12 @@ export function createArenaDrawerController({
         signal: rst.abortController.signal,
         onDelta({ content }) {
           cand.content = content;
-          cand.wordCount = countWords(content);
+          const previewDuringStream = getCandidatePreviewText(cand, context);
+          cand.wordCount = countWords(previewDuringStream || content);
           const cardEl = drawerEl?.querySelector?.(`[data-sna-card-id="${cand.id}"]`);
           const contentEl = cardEl?.querySelector?.('.sna-rp-content');
           if (contentEl) {
-            contentEl.innerHTML = formatRpHtml(content);
+            contentEl.innerHTML = formatRpHtml(previewDuringStream || content);
           }
           const wcEl = cardEl?.querySelector?.('[data-sna-wordcount]');
           if (wcEl) wcEl.textContent = `${cand.wordCount}w`;
@@ -596,7 +809,7 @@ export function createArenaDrawerController({
 
   function render() {
     if (!drawerEl || !currentRun) return;
-    const { settings } = getState();
+    const { settings, context } = getState();
     const layout = settings.mobileArenaLayout === 'stack' ? 'stack' : 'tabs';
     const isBlindMasked = Boolean(currentRun.wasBlind && !currentRun.revealed);
     const anyStreaming = currentRun.candidates.some((c) => c.status === 'streaming');
@@ -688,13 +901,20 @@ export function createArenaDrawerController({
             cand.samplerProfile && SAMPLER_PROFILE_META[cand.samplerProfile]
               ? SAMPLER_PROFILE_META[cand.samplerProfile].shortLabel
               : '';
+          const fullLabel = isBlindMasked
+            ? `${statusDot} Candidate ${cand.letter}`
+            : currentRun.hasSamplerProfiles && profileShort
+              ? `${statusDot} ${cand.letter}: ${profileShort}`
+              : currentRun.hasMixedPresets && cand.effectivePresetName
+                ? `${statusDot} ${cand.letter}: ${cand.effectivePresetName}`
+                : `${statusDot} ${cand.letter}: ${meta.title}`;
           const shortLabel = isBlindMasked
             ? `${statusDot} ${cand.letter}`
             : currentRun.hasSamplerProfiles && profileShort
               ? `${statusDot} ${cand.letter}: ${profileShort}`
               : currentRun.hasMixedPresets && cand.effectivePresetName
-                ? `${statusDot} ${cand.letter}: ${cand.effectivePresetName.slice(0, 14)}`
-                : `${statusDot} ${cand.letter}: ${meta.title.slice(0, 14)}`;
+                ? `${statusDot} ${cand.letter}: ${cand.effectivePresetName}`
+                : `${statusDot} ${cand.letter}: ${meta.title}`;
           const isActive = !stitchModeActive && idx === activeCardIndex;
           return `
             <button
@@ -702,6 +922,7 @@ export function createArenaDrawerController({
               class="sna-arena-tab ${isActive ? 'sna-arena-tab-active' : ''}"
               data-sna-arena-action="select-tab"
               data-sna-index="${idx}"
+              title="${escapeHtml(fullLabel)}"
               role="tab"
               aria-selected="${isActive ? 'true' : 'false'}"
             >${escapeHtml(shortLabel)}</button>
@@ -771,6 +992,13 @@ export function createArenaDrawerController({
           const canPick = cand.status === 'done' && cand.content.trim().length > 0;
           const rst = getCandReviseState(cand.id);
           const hasOriginal = typeof cand.originalContent === 'string';
+          const renderedPreviewHtml =
+            cand.status === 'error' || cand.status === 'aborted'
+              ? ''
+              : renderCandidatePreviewHtml(cand, context);
+          const displayWordCount = renderedPreviewHtml
+            ? countWords(renderedPreviewHtml)
+            : cand.wordCount;
 
           let bodyHtml = '';
           if (cand.status === 'error' || cand.status === 'aborted') {
@@ -794,11 +1022,10 @@ export function createArenaDrawerController({
               hasOriginal && cand.isShowingRevised
                 ? `<div class="sna-revised-banner">✏️ Revised${cand.revisionFeedback ? `: "${escapeHtml(cand.revisionFeedback)}"` : ''}</div>`
                 : '';
-            const previewText = getCandidatePreviewText(cand);
-            const contentHtml = previewText
-              ? formatRpHtml(previewText)
+            const contentHtml = renderedPreviewHtml
+              ? renderedPreviewHtml
               : `<div class="sna-streaming-placeholder">Generating response…</div>`;
-            bodyHtml = `${reasoningHtml}${revisedBanner}<div class="sna-rp-content">${contentHtml}</div>`;
+            bodyHtml = `${reasoningHtml}${revisedBanner}<div class="sna-rp-content mes_text">${contentHtml}</div>`;
           }
 
           const inlineReviseHtml =
@@ -861,7 +1088,7 @@ export function createArenaDrawerController({
                   ${meta.profileBadge}
                   ${meta.samplerBadge}
                   <span class="sna-chip" data-sna-timer="${escapeHtml(cand.id)}">${elapsedStr}</span>
-                  <span class="sna-chip" data-sna-wordcount="${escapeHtml(cand.id)}">${cand.wordCount}w</span>
+                  <span class="sna-chip" data-sna-wordcount="${escapeHtml(cand.id)}">${displayWordCount}w</span>
                 </div>
               </div>
 

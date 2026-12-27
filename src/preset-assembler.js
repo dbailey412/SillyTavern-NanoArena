@@ -588,7 +588,13 @@ export function compileRegexScriptPattern(findRegex) {
  */
 export function applyPresetOutputRegexes(
   rawText,
-  { presetObj = null, forDisplayOnly = false, regexMod = null } = {},
+  {
+    presetObj = null,
+    forDisplayOnly = false,
+    regexMod = null,
+    depth = 0,
+    substituteParams = null,
+  } = {},
 ) {
   if (typeof rawText !== 'string' || !rawText) return rawText || '';
 
@@ -601,13 +607,35 @@ export function applyPresetOutputRegexes(
       if (script.promptOnly) continue;
       if (!forDisplayOnly && script.markdownOnly) continue;
 
+      if (Number.isFinite(script.minDepth) && depth < script.minDepth) continue;
+      if (Number.isFinite(script.maxDepth) && depth > script.maxDepth) continue;
+
       const placement = Array.isArray(script.placement) ? script.placement : [];
       if (!placement.includes(AI_OUTPUT_PLACEMENT)) continue;
 
-      const re = compileRegexScriptPattern(script.findRegex);
+      const rawReplacement = String(script.replaceString ?? '');
+      // Avoid mutating global chat variables during read-only Arena card previews
+      if (forDisplayOnly && /\{\{\s*(?:setvar|setglobalvar|addvar|incvar|decvar)::/i.test(rawReplacement)) {
+        continue;
+      }
+
+      let findSource = String(script.findRegex ?? '');
+      if (findSource.includes('{{')) {
+        if (typeof substituteParams === 'function') {
+          try {
+            findSource = String(substituteParams(findSource) ?? findSource);
+          } catch {
+            // Keep original findSource
+          }
+        }
+        // If macro conditionals remain unexpanded (no host macro engine), skip safely
+        if (/\{\{#if\b/i.test(findSource)) continue;
+      }
+
+      const re = compileRegexScriptPattern(findSource);
       if (!re) continue;
 
-      const replacement = String(script.replaceString ?? '').replace(/\{\{match\}\}/gi, '$&');
+      const replacement = rawReplacement.replace(/\{\{match\}\}/gi, '$&');
       try {
         result = result.replace(re, replacement);
       } catch {

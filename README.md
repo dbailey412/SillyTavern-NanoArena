@@ -1,4 +1,4 @@
-# SillyTavern-NanoArena v2.2.0 (`NanoGPT Curator & Arena`)
+# SillyTavern-NanoArena v2.2.1 (`NanoGPT Curator & Arena`)
 
 Zero-build-step client-side extension for **SillyTavern** and **TauriTavern (v2.5.1+ Android/Desktop)** combining:
 
@@ -47,11 +47,13 @@ Zero-build-step client-side extension for **SillyTavern** and **TauriTavern (v2.
    - **1-Tap `🎲 Sampler Arena (3 Coupled Vibes)`**: populates 3 distinct slots on the active model + active preset (`❄️ Grounded / Crisp`, `⚖️ Preset Baseline`, `🔥 Expressive / Coupled-Hot`), masks sampler recipes & profile labels in Blind Mode until revealed/picked, persists `sampler_summary` + `sampler_overrides` in `swipe_info[i].extra` and `message.extra`, and adds a 1-tap **`🎛 Apply Samplers`** button on revealed cards to copy winning samplers directly into active `oai_settings`.
 
 7. **Built-In 1-Tap `⬆ Self-Update` & Automatic `Preset-Auto-Guard` Git Source Healer (v2.2.0)**
-   - Adds a compact **`⬆ Update`** button directly inside the Curator Modal header and **`⬆ Check for NanoArena Update`** (`v2.2.0`) inside Extension Settings, calling `/api/extensions/discover` + `/api/extensions/update` with automatic `third-party/` name fallback and auto-reload when a newer commit is pulled.
+   - Adds a compact **`⬆ Update`** button directly inside the Curator Modal header and **`⬆ Check for NanoArena Update`** (`v2.2.1`) inside Extension Settings, calling `/api/extensions/discover` + `/api/extensions/update` with automatic `third-party/` name fallback and auto-reload when a newer commit is pulled.
    - Automatically detects zip-imported `.git`-less `Preset-Auto-Guard` once on startup via `/api/extensions/version`, cleanly reinstalls it from `https://github.com/dbailey412/Preset-Auto-Guard` (preserving 100% of `extensionSettings.PresetAutoGuard`), and provides a manual **`🔧 Repair Preset-Auto-Guard Git Link`** button in Settings so TauriTavern's `Update all` runs error-free.
 
-8. **Automatic One-Time Legacy `GuidedGenerations-Extension` Cleanup (v2.0.0)**
-   - Automatically detects and removes legacy `GuidedGenerations-Extension` on startup via `/api/extensions/discover` + `/api/extensions/delete`, disables it in `disabledExtensions`, hides any already-rendered `#gg_*` / `.gg-*` controls, and provides a manual button in Extension Settings.
+8. **Chat-Accurate Rich HTML/HUD Previews & Mobile Ergonomics Polish (v2.2.1)**
+   - **Chat-Accurate Rich Preview Renderer**: routes completed active-preset Arena cards through native `context.messageFormatting()` + `DOMPurify` inside `.sna-rp-content.mes_text` (and applies depth-aware scoped preset regexes + HTML-safe Markdown + sanitizer on custom-preset slots), so `<style>` + `<details>` HUDs (`DEUS EX MACHINA V5` `.dem-card`, Nemo, Sola, Lucid Loom) and Dialogue Colorizer quotes render just like main chat instead of raw CSS text, while stripping `<style>`/`<svg>`/HTML tags from word counts.
+   - **Non-Overlapping Arena Tabs & Wrapped Header Actions**: ellipsizes long model/preset tab pills (`flex: 0 0 auto; max-width: 145px; overflow: hidden; text-overflow: ellipsis`) inside a smooth horizontal scroll strip and wraps header actions cleanly on narrow mobile viewports.
+   - **Unified Mobile Curator Scroll & Collapsible `⚔️ Arena Lineup`**: moves the Arena Lineup and filter toggles into a unified mobile scroll flow with a sticky search/tabs bar (plus a compact `⚔️ N/4 · Run` quick-launch pill), a 1-tap collapsible `⚔️ Arena Lineup (N/4)` toggle, non-wrapping tier badges, `z-index: 30100+` overlays, and removal of the retired one-time `GuidedGenerations` migration code.
 
 ## Installation (1-Tap Git URL)
 

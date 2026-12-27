@@ -11,7 +11,6 @@ import {
   syncOpenAiModelList,
 } from './src/curator-sync.js';
 import { createDirectorNoteStore } from './src/director-note.js';
-import { cleanupLegacyGuidedGenerations } from './src/legacy-cleanup.js';
 import { getActivePresetName } from './src/preset-assembler.js';
 import { createReviseSheetController } from './src/revise-ui.js';
 import { applySamplersToActiveSettings, buildSamplerArenaSlots } from './src/sampler-spice.js';
@@ -34,7 +33,6 @@ const state = {
   fetchedAt: 0,
   isSyncingSelect: false,
   activeArenaRun: null,
-  lastLegacyCleanupResult: null,
   isCheckingUpdate: false,
   lastSelfUpdateResult: null,
   lastPresetAutoGuardHealResult: null,
@@ -201,33 +199,6 @@ async function handleLaunchArena(customLineup = null, options = {}) {
   } catch (err) {
     drawerCtrl?.showToast(`Arena error: ${err?.message || err}`);
     return null;
-  }
-}
-
-async function handleRemoveLegacyGuidedGenerations(force = false) {
-  try {
-    const res = await cleanupLegacyGuidedGenerations({
-      context: state.context,
-      settings: state.settings,
-      doc: globalThis.document,
-      force,
-      onToast(msg) {
-        drawerCtrl?.showToast(msg);
-      },
-    });
-    state.lastLegacyCleanupResult = res;
-    settingsUiCtrl?.render();
-    if (force && !res.found && res.message) {
-      drawerCtrl?.showToast(res.message);
-    }
-    return res;
-  } catch (err) {
-    const fallback = { skipped: false, found: false, deleted: false, error: err?.message || String(err) };
-    state.lastLegacyCleanupResult = fallback;
-    if (force) {
-      drawerCtrl?.showToast(`Legacy cleanup error: ${fallback.error}`);
-    }
-    return fallback;
   }
 }
 
@@ -507,9 +478,6 @@ export async function initNanoArena() {
     onOpenStitch() {
       stitchSheetCtrl?.open();
     },
-    onRemoveLegacyGuidedGenerations(force) {
-      return handleRemoveLegacyGuidedGenerations(force);
-    },
     onSelfUpdate() {
       return handleSelfUpdate();
     },
@@ -536,7 +504,6 @@ export async function initNanoArena() {
     openStitch: () => stitchSheetCtrl?.open(),
     getDirectorNote: () => directorNoteStore?.get() || '',
     setDirectorNote: (val) => directorNoteStore?.set(val),
-    removeLegacyGuidedGenerations: (force = true) => handleRemoveLegacyGuidedGenerations(force),
     checkSelfUpdate: (opts) => handleSelfUpdate(opts),
     healPresetAutoGuard: (force = true) => handleHealPresetAutoGuard(force),
     buildSamplerArenaSlots,
@@ -547,14 +514,6 @@ export async function initNanoArena() {
         doc: globalThis.document,
       }),
   };
-
-  // Automatic one-time legacy GuidedGenerations removal (non-blocking)
-  if (
-    state.settings.autoRemoveGuidedGenerations !== false &&
-    !state.settings.guidedGenerationsRemoved
-  ) {
-    void handleRemoveLegacyGuidedGenerations(false);
-  }
 
   // Automatic one-time Preset-Auto-Guard Git source metadata healer (non-blocking)
   if (

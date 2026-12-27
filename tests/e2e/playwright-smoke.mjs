@@ -413,7 +413,17 @@ function startMockServer() {
             { findRegex: '/\\\\[CELIA_DISP\\\\]/g', replaceString: '★', placement: [2], disabled: false, markdownOnly: true, promptOnly: false },
           ]),
           makeMockPreset('Freaky Frankenstein 5.8', 'PRESET_FRANKENSTEIN_PROMPT', 1.25),
-          makeMockPreset('DEUS EX MACHINA V5.0', 'PRESET_DEUS_PROMPT', 0.72),
+          makeMockPreset('DEUS EX MACHINA V5.0', 'PRESET_DEUS_PROMPT', 0.72, [
+            {
+              findRegex: '/<scene_plan>([\\\\s\\\\S]*?)<\\\\/scene_plan>/gi',
+              replaceString:
+                '<style>.dem-card{background:rgb(51, 40, 78);/* Unfold HUD */color:rgb(236, 229, 218);padding:8px;border-radius:10px;}</style><details class="dem-card" open><summary>Scene Plan</summary><div class="dem-card__body">$1</div></details>',
+              placement: [2],
+              disabled: false,
+              markdownOnly: true,
+              promptOnly: false,
+            },
+          ]),
           makeMockPreset('Megumin Suite v2', 'PRESET_MEGUMIN_PROMPT', 0.95),
           makeMockPreset('Weep v4.2', 'PRESET_WEEP4_PROMPT', 1.0),
           makeMockPreset('Weep v3.1', 'PRESET_WEEP3_PROMPT', 1.0),
@@ -527,7 +537,8 @@ function startMockServer() {
         ];
       } else if (firstSys.includes('PRESET_DEUS_PROMPT')) {
         chunks = [
-          `Deus Ex Machina crisp scene.\n\n`,
+          `<scene_plan>Track rain ambiance and tactical exits.</scene_plan>\n\n`,
+          `*Deus Ex Machina crisp scene.*\n\n`,
           `"Deus tactical response."`,
         ];
       } else {
@@ -642,21 +653,19 @@ async function runSmokeTest() {
 
     await page.goto(baseUrl, { waitUntil: 'networkidle' });
 
-    // Wait for catalog load, automatic legacy GuidedGenerations cleanup & Preset-Auto-Guard Git healer
+    // Wait for catalog load & automatic Preset-Auto-Guard Git healer
     await page.waitForSelector('.sna-curator-toolbar [data-sna-role="billing-badge"]');
     await page.waitForFunction(() => window.SillyTavernNanoArena?.getState()?.catalogModels?.length === 7);
-    await page.waitForFunction(
-      () => window.SillyTavernNanoArena?.getState()?.settings?.guidedGenerationsRemoved === true,
-    );
     await page.waitForFunction(
       () => window.SillyTavernNanoArena?.getState()?.settings?.presetAutoGuardGitHealed === true,
     );
 
-    // 1. Verify Automatic One-Time GuidedGenerations-Extension Removal + Preset-Auto-Guard Git Healer
-    assert.ok(legacyCalls.discover >= 2, 'Expected /api/extensions/discover called for cleanup & git healer');
-    assert.ok(
-      legacyCalls.deletes.some((d) => d.extensionName === 'third-party/GuidedGenerations-Extension'),
-      'Expected GuidedGenerations-Extension deleted',
+    // 1. Verify one-time GuidedGenerations cleanup was removed in v2.2.1 while Preset-Auto-Guard Git Healer works
+    assert.ok(legacyCalls.discover >= 1, 'Expected /api/extensions/discover called for git healer');
+    assert.equal(
+      legacyCalls.deletes.some((d) => String(d.extensionName).includes('GuidedGenerations')),
+      false,
+      'One-time GuidedGenerations auto-delete should no longer run in v2.2.1',
     );
     assert.ok(
       legacyCalls.versions.some((v) => String(v.extensionName).includes('Preset-Auto-Guard')),
@@ -671,15 +680,6 @@ async function runSmokeTest() {
       legacyCalls.installs[0].url,
       'https://github.com/dbailey412/Preset-Auto-Guard',
       'Preset-Auto-Guard must be reinstalled from https://github.com/dbailey412/Preset-Auto-Guard',
-    );
-    const ggRemovalState = await page.evaluate(() => ({
-      ggBtnDisplay: document.getElementById('gg_menu_button').style.display,
-      disabledExts: window.SillyTavern.getContext().extensionSettings.disabledExtensions,
-    }));
-    assert.equal(ggRemovalState.ggBtnDisplay, 'none', '#gg_menu_button should be hidden immediately');
-    assert.ok(
-      ggRemovalState.disabledExts.includes('third-party/GuidedGenerations-Extension'),
-      'GuidedGenerations should be added to disabledExtensions',
     );
 
     // 2. Verify Curator v1.0.0 features: model_list sync, filter pills, Auto-PAYG Billing Guard
@@ -739,13 +739,27 @@ async function runSmokeTest() {
     assert.equal(afterSilent.lastMsg.is_user, true);
     assert.equal(afterSilent.lastMsg.mes, 'enter tavern in rain');
 
-    // 5. Open Curator modal, verify >=44px mobile touch targets, arm 3 models, enable Blind Mode
+    // 5. Open Curator modal, verify z-index > 30000, >=44px mobile touch targets, unified scroll + collapsible lineup, arm 3 models, enable Blind Mode
     await page.click('.sna-curator-toolbar button[data-sna-action="open-curator"]');
     await page.waitForSelector('[data-sna-component="curator-modal"]:not(.sna-hidden)');
-    const btnHeight = await page.evaluate(() =>
-      document.querySelector('[data-sna-modal-action="arena-toggle"]').getBoundingClientRect().height,
+    const curatorLayoutCheck = await page.evaluate(() => {
+      const modal = document.querySelector('[data-sna-component="curator-modal"]');
+      const scrollBox = modal.querySelector('[data-sna-role="modal-scroll"]');
+      const badge = modal.querySelector('.sna-badge');
+      return {
+        zIndex: Number(getComputedStyle(modal).zIndex),
+        scrollBoxHeight: scrollBox.getBoundingClientRect().height,
+        badgeWhiteSpace: getComputedStyle(badge).whiteSpace,
+        btnHeight: modal.querySelector('[data-sna-modal-action="arena-toggle"]').getBoundingClientRect().height,
+      };
+    });
+    assert.ok(curatorLayoutCheck.zIndex >= 30100, `Expected Curator z-index >= 30100, got ${curatorLayoutCheck.zIndex}`);
+    assert.ok(
+      curatorLayoutCheck.scrollBoxHeight >= 740,
+      `Expected unified mobile scroll viewport >= 740px on 844px screen, got ${curatorLayoutCheck.scrollBoxHeight}px`,
     );
-    assert.ok(btnHeight >= 44, `Expected touch target >= 44px, got ${btnHeight}px`);
+    assert.equal(curatorLayoutCheck.badgeWhiteSpace, 'nowrap', '.sna-badge must have white-space: nowrap');
+    assert.ok(curatorLayoutCheck.btnHeight >= 44, `Expected touch target >= 44px, got ${curatorLayoutCheck.btnHeight}px`);
 
     const arenaLineup = [
       'deepseek/deepseek-v4-flash',
@@ -757,6 +771,19 @@ async function runSmokeTest() {
         `[data-sna-component="curator-modal"] button[data-sna-modal-action="arena-toggle"][data-sna-model-id="${modelId}"]`,
       );
     }
+
+    // Verify collapsible `⚔️ Arena Lineup (3/4)` toggle collapses & re-expands slot list cleanly
+    await page.click('[data-sna-component="curator-modal"] button[data-sna-modal-action="toggle-lineup-collapse"]');
+    const collapsedHidden = await page.evaluate(() =>
+      document.querySelector('[data-sna-role="arena-slots-list"]').classList.contains('sna-hidden'),
+    );
+    assert.equal(collapsedHidden, true, 'Tapping Arena Lineup header should collapse slot rows');
+    await page.click('[data-sna-component="curator-modal"] button[data-sna-modal-action="toggle-lineup-collapse"]');
+    const expandedHidden = await page.evaluate(() =>
+      document.querySelector('[data-sna-role="arena-slots-list"]').classList.contains('sna-hidden'),
+    );
+    assert.equal(expandedHidden, false, 'Tapping Arena Lineup header again should expand slot rows');
+
     await page.check('[data-sna-component="curator-modal"] input[data-sna-toggle="blindMode"]');
     await page.click('[data-sna-component="curator-modal"] button[data-sna-modal-action="close"]');
 
@@ -1014,6 +1041,73 @@ async function runSmokeTest() {
     assert.ok(celiaCardInfo.bodyText.includes('★'), 'Celia scoped markdownOnly display regex should preview');
     assert.ok(!celiaCardInfo.bodyText.includes('[CELIA_PERM]'), 'Celia permanent regex should strip token in preview');
 
+    // Switch to the DEUS EX MACHINA V5.0 mobile tab so its card is active & laid out on screen
+    const deusCardIdx = await page.evaluate(() =>
+      [...document.querySelectorAll('.sna-arena-card')].findIndex((c) =>
+        c.textContent.includes('Preset: DEUS EX MACHINA V5.0'),
+      ),
+    );
+    assert.ok(deusCardIdx >= 0, 'Expected DEUS EX MACHINA V5.0 card');
+    await page.click(`.sna-arena-mobile-tabs button[data-sna-arena-action="select-tab"][data-sna-index="${deusCardIdx}"]`);
+
+    // v2.2.1 E2E checks: DEUS EX MACHINA V5.0 rich HTML/CSS preview + non-overlapping tabs & wrapped header buttons!
+    const v221DrawerCheck = await page.evaluate(() => {
+      const drawer = document.querySelector('[data-sna-component="arena-drawer"]');
+      const cards = [...document.querySelectorAll('.sna-arena-card')];
+      const deusCard = cards.find((c) => c.textContent.includes('Preset: DEUS EX MACHINA V5.0'));
+      const demDetails = deusCard?.querySelector('details.dem-card');
+      const rpContent = deusCard?.querySelector('.sna-rp-content');
+      const tabs = [...drawer.querySelectorAll('.sna-arena-tab')];
+      const tabRects = tabs.map((t) => {
+        const r = t.getBoundingClientRect();
+        const cs = getComputedStyle(t);
+        return {
+          left: r.left,
+          right: r.right,
+          overflow: cs.overflow,
+          textOverflow: cs.textOverflow,
+        };
+      });
+      let tabsOverlap = false;
+      for (let i = 0; i < tabRects.length - 1; i++) {
+        if (tabRects[i].right > tabRects[i + 1].left + 0.5) {
+          tabsOverlap = true;
+        }
+      }
+      const headerBtns = [...drawer.querySelectorAll('.sna-arena-header-actions > *')];
+      const headerClipped = headerBtns.some((el) => {
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && (r.right > window.innerWidth + 1 || r.left < -1);
+      });
+
+      return {
+        drawerZIndex: Number(getComputedStyle(drawer).zIndex),
+        hasMesTextClass: Boolean(rpContent?.classList.contains('mes_text')),
+        hasDemDetails: Boolean(demDetails),
+        demBgColor: demDetails ? getComputedStyle(demDetails).backgroundColor : '',
+        deusVisibleText: rpContent?.innerText || '',
+        tabsOverlap,
+        allTabsHiddenOverflow: tabRects.every((t) => t.overflow === 'hidden' && t.textOverflow === 'ellipsis'),
+        headerClipped,
+      };
+    });
+    assert.ok(v221DrawerCheck.drawerZIndex >= 30110, 'Arena drawer z-index must be >= 30110');
+    assert.equal(v221DrawerCheck.hasMesTextClass, true, '.sna-rp-content must include .mes_text');
+    assert.equal(v221DrawerCheck.hasDemDetails, true, 'DEUS EX MACHINA card must render real <details class="dem-card">');
+    assert.equal(
+      v221DrawerCheck.demBgColor,
+      'rgb(51, 40, 78)',
+      'DEUS EX MACHINA <style> block must style .dem-card instead of rendering as escaped text',
+    );
+    assert.ok(
+      !v221DrawerCheck.deusVisibleText.includes('Unfold HUD') &&
+        !v221DrawerCheck.deusVisibleText.includes('.dem-card{'),
+      `Raw CSS leaked into visible card text: ${v221DrawerCheck.deusVisibleText}`,
+    );
+    assert.equal(v221DrawerCheck.tabsOverlap, false, 'Arena mobile tabs must never overlap adjacent pills');
+    assert.equal(v221DrawerCheck.allTabsHiddenOverflow, true, 'Arena mobile tabs must clip/ellipsize overflow');
+    assert.equal(v221DrawerCheck.headerClipped, false, 'Arena header action controls must wrap within 390px viewport');
+
     // Pick Celia V5.4 as winner -> verify preset adopted & swipe_info.extra.preset persisted!
     await page.evaluate((id) => {
       const btn = document.querySelector(
@@ -1057,7 +1151,7 @@ async function runSmokeTest() {
     await page.click('[data-sna-component="curator-modal"] button[data-sna-modal-action="self-update"]');
     await page.waitForFunction(() => {
       const t = document.querySelector('[data-sna-component="toast"]');
-      return t && t.textContent.includes('NanoArena v2.2.0 is already on the latest commit');
+      return t && t.textContent.includes('NanoArena v2.2.1 is already on the latest commit');
     });
     assert.equal(legacyCalls.updates.length, preUpdateCalls + 1, 'Expected /api/extensions/update called once');
 

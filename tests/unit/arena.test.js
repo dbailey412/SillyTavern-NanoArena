@@ -1,12 +1,18 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { getCandidateDisplayMeta } from '../../src/arena-drawer.js';
+import {
+  formatRpHtml,
+  getCandidateDisplayMeta,
+  renderCandidatePreviewHtml,
+} from '../../src/arena-drawer.js';
 import {
   buildModelGenerationRequest,
   buildSwipeCommitData,
   commitArenaWinner,
+  countWords,
 } from '../../src/arena-runner.js';
+import { applyPresetOutputRegexes } from '../../src/preset-assembler.js';
 import { getLeaderboardRows, normalizeSettings } from '../../src/settings.js';
 import {
   classifyGenerationError,
@@ -220,4 +226,123 @@ test('Native swipes + swipe_info commit applies AI_OUTPUT regex, saves chat, and
   assert.equal(lb[1].modelId, 'sub/deepseek-v4');
   assert.equal(lb[1].wins, 0);
   assert.equal(lb[1].appearances, 1);
+});
+
+test('v2.2.1 Rich Preview Renderer preserves <style>/<details>/<svg>, blocks XSS, routes messageFormatting, and strips CSS from countWords', () => {
+  const demHtmlAndProse = [
+    '<style>',
+    '.dem-card { --dem-paper: #33284e; /* Unfold animation */ color: #ece5da; }',
+    '</style>',
+    '<details class="dem-card dem-scene-plan" open><summary><span class="dem-card__icon"><svg viewBox="0 0 64 64"><ellipse cx="32" cy="57" rx="22" ry="3.2" fill="#000"></ellipse></svg></span>Scene Plan</summary><div class="dem-scene-plan__body">Keep banter brisk.</div></details>',
+    '<script>window.__xss = 1;</script><img src="x" onerror="alert(1)">',
+    '',
+    '*Rain tapped the glass.* "You are late," **Lyra** murmured.',
+  ].join('\n');
+
+  const formatted = formatRpHtml(demHtmlAndProse);
+
+  // <style> block & CSS comments stay intact (never turned into <em> or escaped into visible text)
+  assert.ok(formatted.includes('<style>'), 'Expected real <style> tag preserved');
+  assert.ok(
+    formatted.includes('/* Unfold animation */'),
+    'CSS comment inside <style> must NOT be corrupted by *italics* parser',
+  );
+  // HTML tag attributes stay intact (not wrapped in <q>)
+  assert.ok(formatted.includes('<details class="dem-card dem-scene-plan" open>'));
+  assert.ok(formatted.includes('<svg viewBox="0 0 64 64">'));
+  // Prose outside tags gets italics, bold, and quote formatting
+  assert.ok(formatted.includes('<em class="sna-rp-em">Rain tapped the glass.</em>'));
+  assert.ok(formatted.includes('<q class="sna-rp-quote">&quot;You are late,&quot;</q>'));
+  assert.ok(formatted.includes('<strong>Lyra</strong>'));
+  // XSS vectors stripped
+  assert.ok(!formatted.includes('<script'), '<script> must be stripped');
+  assert.ok(!formatted.includes('onerror'), 'inline onerror handler must be stripped');
+
+  // countWords strips <style>, <svg>, and HTML tags completely
+  const wc = countWords(formatted);
+  assert.equal(
+    wc,
+    14,
+    `Expected 14 visible words ("Scene Plan Keep banter brisk. Rain tapped the glass. You are late, Lyra murmured."), got ${wc}`,
+  );
+
+  // Active-preset completed card routes through context.messageFormatting with undefined message_id (depth 0)
+  const formattingCalls = [];
+  const mockContext = {
+    name2: 'Lyra',
+    substituteParams: (s) => s.replace(/\{\{#if \.enabled\}\}([\s\S]*?)\{\{\/if\}\}/g, '$1'),
+    messageFormatting(mes, chName, isSystem, isUser, messageId) {
+      formattingCalls.push({ mes, chName, isSystem, isUser, messageId });
+      return `<div class="native-st-formatted">${mes}</div>`;
+    },
+  };
+
+  const activeCand = {
+    content: 'Hello from active preset!',
+    usesCustomPreset: false,
+    status: 'done',
+  };
+  const activeHtml = renderCandidatePreviewHtml(activeCand, mockContext);
+  assert.equal(formattingCalls.length, 1);
+  assert.equal(formattingCalls[0].chName, 'Lyra');
+  assert.equal(formattingCalls[0].messageId, undefined, 'message_id must be omitted so depth=0');
+  assert.ok(activeHtml.includes('class="native-st-formatted"'));
+
+  // Custom-preset slot bypasses active-preset messageFormatting, respects minDepth/maxDepth & skips setvar on preview
+  const customPresetObj = {
+    extensions: {
+      regex_scripts: [
+        {
+          scriptName: 'Skip deeper turns',
+          findRegex: '/banter/g',
+          replaceString: 'WRONG_DEPTH',
+          placement: [2],
+          minDepth: 1,
+          maxDepth: 2,
+          markdownOnly: true,
+        },
+        {
+          scriptName: 'Skip variable mutation in preview',
+          findRegex: '/^/',
+          replaceString: '{{setvar::dem_mem::1}}',
+          placement: [2],
+          markdownOnly: false,
+        },
+        {
+          scriptName: 'DEM Scene Plan HUD',
+          findRegex: '/{{#if .enabled}}<scene_plan>([\\s\\S]*?)<\\/scene_plan>{{/if}}/gi',
+          replaceString: '<style>.dem-card{color:#ece5da}</style><details class="dem-card"><summary>Plan</summary>$1</details>',
+          placement: [2],
+          minDepth: null,
+          maxDepth: 0,
+          markdownOnly: true,
+        },
+      ],
+    },
+  };
+
+  const previewRegexed = applyPresetOutputRegexes(
+    '<scene_plan>Keep banter sharp.</scene_plan>\n\n"Ready?"',
+    {
+      presetObj: customPresetObj,
+      forDisplayOnly: true,
+      depth: 0,
+      substituteParams: mockContext.substituteParams,
+    },
+  );
+  assert.ok(!previewRegexed.includes('WRONG_DEPTH'), 'minDepth=1 script must not fire at depth=0');
+  assert.ok(!previewRegexed.includes('setvar'), 'setvar script must be skipped in display preview');
+  assert.ok(previewRegexed.includes('<details class="dem-card">'));
+
+  const customCand = {
+    content: '<scene_plan>Keep banter sharp.</scene_plan>\n\n"Ready?"',
+    usesCustomPreset: true,
+    presetObj: customPresetObj,
+    status: 'done',
+  };
+  const customHtml = renderCandidatePreviewHtml(customCand, mockContext);
+  assert.equal(formattingCalls.length, 1, 'Custom-preset slot must not run active-preset messageFormatting');
+  assert.ok(customHtml.includes('<style>.dem-card{color:#ece5da}</style>'));
+  assert.ok(customHtml.includes('<details class="dem-card"><summary>Plan</summary>Keep banter sharp.</details>'));
+  assert.ok(customHtml.includes('<q class="sna-rp-quote">&quot;Ready?&quot;</q>'));
 });
