@@ -1,0 +1,290 @@
+/**
+ * Incremental SSE & JSON chat-completion response parser for NanoGPT / OpenAI-compatible backends.
+ * Handles split network chunks, CRLF/LF line endings, `[DONE]` sentinels, `reasoning_content` /
+ * `reasoning` fields, non-streaming JSON responses, and helpful NanoGPT upstream error hints.
+ */
+
+export function extractDeltaFromChunk(obj) {
+  if (!obj || typeof obj !== 'object') return { content: '', reasoning: '', error: null };
+
+  if (obj.error) {
+    const msg =
+      typeof obj.error === 'string'
+        ? obj.error
+        : obj.error.message || JSON.stringify(obj.error);
+    return { content: '', reasoning: '', error: msg };
+  }
+
+  const choice = Array.isArray(obj.choices) ? obj.choices[0] : null;
+  if (!choice) {
+    // Handle some proxy/Anthropic-style streaming envelopes if ever encountered
+    if (typeof obj.content === 'string') return { content: obj.content, reasoning: '', error: null };
+    return { content: '', reasoning: '', error: null };
+  }
+
+  const delta = choice.delta || choice.message || {};
+  let content = '';
+  if (typeof delta.content === 'string') {
+    content = delta.content;
+  } else if (Array.isArray(delta.content)) {
+    content = delta.content
+      .map((part) => (typeof part === 'string' ? part : part?.text || ''))
+      .join('');
+  } else if (typeof choice.text === 'string') {
+    content = choice.text;
+  }
+
+  let reasoning = '';
+  if (typeof delta.reasoning_content === 'string') {
+    reasoning = delta.reasoning_content;
+  } else if (typeof delta.reasoning === 'string') {
+    reasoning = delta.reasoning;
+  } else if (typeof delta.thinking === 'string') {
+    reasoning = delta.thinking;
+  }
+
+  return { content, reasoning, error: null };
+}
+
+export function createSseParser({ onDelta, onDone, onError } = {}) {
+  let buffer = '';
+  let content = '';
+  let reasoning = '';
+  let finished = false;
+
+  function processEventBlock(rawBlock) {
+    const lines = rawBlock.split(/\r?\n/);
+    const dataLines = [];
+    for (const line of lines) {
+      if (!line || line.startsWith(':')) continue;
+      if (line.startsWith('data:')) {
+        dataLines.push(line.slice(5).trimStart());
+      }
+    }
+    if (dataLines.length === 0) return;
+
+    const payload = dataLines.join('\n').trim();
+    if (!payload) return;
+    if (payload === '[DONE]') {
+      finished = true;
+      onDone?.({ content, reasoning });
+      return;
+    }
+
+    let parsed;
+    try {
+      parsed = JSON.parse(payload);
+    } catch {
+      return;
+    }
+
+    const delta = extractDeltaFromChunk(parsed);
+    if (delta.error) {
+      onError?.(new Error(delta.error));
+      return;
+    }
+    if (delta.content || delta.reasoning) {
+      content += delta.content;
+      reasoning += delta.reasoning;
+      onDelta?.({
+        deltaContent: delta.content,
+        deltaReasoning: delta.reasoning,
+        content,
+        reasoning,
+      });
+    }
+  }
+
+  return {
+    feed(chunkText) {
+      if (finished || !chunkText) return;
+      buffer += chunkText;
+
+      // Split on blank line (\n\n or \r\n\r\n)
+      const parts = buffer.split(/\r?\n\r?\n/);
+      buffer = parts.pop() ?? '';
+      for (const block of parts) {
+        if (block.trim()) {
+          processEventBlock(block);
+        }
+      }
+    },
+
+    flush() {
+      if (!finished && buffer.trim()) {
+        processEventBlock(buffer);
+        buffer = '';
+      }
+      if (!finished) {
+        finished = true;
+        onDone?.({ content, reasoning });
+      }
+      return { content, reasoning };
+    },
+
+    getResult() {
+      return { content, reasoning };
+    },
+  };
+}
+
+export function parseNonStreamingJson(json) {
+  const delta = extractDeltaFromChunk(json);
+  if (delta.error) {
+    throw new Error(delta.error);
+  }
+  return {
+    content: delta.content,
+    reasoning: delta.reasoning,
+  };
+}
+
+/**
+ * Consume a Fetch `Response` (streaming SSE or JSON) and deliver incremental updates.
+ */
+export async function readChatCompletionResponse(response, { onDelta } = {}) {
+  const contentType = String(response.headers?.get?.('content-type') || '').toLowerCase();
+
+  if (!response.ok) {
+    let rawBody = '';
+    try {
+      rawBody = await response.text();
+    } catch {
+      rawBody = '';
+    }
+    let parsedMsg = rawBody;
+    try {
+      const parsed = JSON.parse(rawBody);
+      parsedMsg = parsed?.error?.message || parsed?.message || parsed?.error || rawBody;
+    } catch {
+      // Keep raw text
+    }
+    const err = new Error(parsedMsg || `HTTP ${response.status}`);
+    err.status = response.status;
+    err.rawBody = rawBody;
+    throw err;
+  }
+
+  // Non-streaming JSON response
+  if (contentType.includes('application/json') && !contentType.includes('text/event-stream')) {
+    const json = await response.json();
+    const result = parseNonStreamingJson(json);
+    if (result.content || result.reasoning) {
+      onDelta?.({
+        deltaContent: result.content,
+        deltaReasoning: result.reasoning,
+        content: result.content,
+        reasoning: result.reasoning,
+      });
+    }
+    return result;
+  }
+
+  // Stream SSE body if readable stream is available
+  if (response.body && typeof response.body.getReader === 'function') {
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let streamError = null;
+    const parser = createSseParser({
+      onDelta,
+      onError(err) {
+        streamError = err;
+      },
+    });
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      const chunk = decoder.decode(value, { stream: true });
+      parser.feed(chunk);
+      if (streamError) throw streamError;
+    }
+    const tail = decoder.decode();
+    if (tail) parser.feed(tail);
+    const result = parser.flush();
+    if (streamError) throw streamError;
+    return result;
+  }
+
+  // Fallback for environments returning full text body
+  const text = await response.text();
+  if (text.trim().startsWith('{')) {
+    const result = parseNonStreamingJson(JSON.parse(text));
+    if (result.content || result.reasoning) {
+      onDelta?.({
+        deltaContent: result.content,
+        deltaReasoning: result.reasoning,
+        content: result.content,
+        reasoning: result.reasoning,
+      });
+    }
+    return result;
+  }
+
+  let streamError = null;
+  const parser = createSseParser({
+    onDelta,
+    onError(err) {
+      streamError = err;
+    },
+  });
+  parser.feed(text);
+  const result = parser.flush();
+  if (streamError) throw streamError;
+  return result;
+}
+
+/**
+ * Produce a helpful, user-facing error message + hint for common NanoGPT / API errors.
+ */
+export function classifyGenerationError(err, { tier = null, source = 'nanogpt' } = {}) {
+  const status = err?.status || null;
+  const message = String(err?.message || err || 'Request failed');
+  const lower = message.toLowerCase();
+
+  if (err?.name === 'AbortError' || lower.includes('aborted')) {
+    return {
+      title: 'Cancelled',
+      message: 'Generation cancelled by user.',
+      hint: '',
+      aborted: true,
+    };
+  }
+
+  const looksLikeSubRestriction =
+    source === 'nanogpt' &&
+    (status === 403 || status === 400 || status === 402) &&
+    (tier === 'payg' ||
+      lower.includes('subscription') ||
+      lower.includes('payg') ||
+      lower.includes('balance') ||
+      lower.includes('insufficient') ||
+      lower.includes('not included') ||
+      lower.includes('not allowed') ||
+      lower.includes('restricted'));
+
+  if (looksLikeSubRestriction) {
+    return {
+      title: `NanoGPT Billing / Access (${status || 'Blocked'})`,
+      message,
+      hint: 'This looks like a PAYG model blocked by your NanoGPT account settings or balance. Check NanoGPT website settings (disable "Subscription-only models" restriction) or top up your PAYG balance — other Arena models continue unaffected.',
+      aborted: false,
+    };
+  }
+
+  if (status === 429 || lower.includes('rate limit')) {
+    return {
+      title: 'Rate Limited (429)',
+      message,
+      hint: 'Provider rate limit hit while running parallel requests. You can retry with fewer concurrent models.',
+      aborted: false,
+    };
+  }
+
+  return {
+    title: status ? `Error (${status})` : 'Generation Error',
+    message,
+    hint: '',
+    aborted: false,
+  };
+}

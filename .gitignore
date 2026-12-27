@@ -1,0 +1,11 @@
+node_modules/
+.agy*
+agy_*.log
+*.log
+playwright-report/
+test-results/
+SPEC.md
+run_agy.ps1
+BUILD_COMPLETE.json
+.DS_Store
+Thumbs.db

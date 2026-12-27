@@ -1,0 +1,369 @@
+import { createArenaDrawerController } from './src/arena-drawer.js';
+import { commitArenaWinner, launchParallelArenaRun } from './src/arena-runner.js';
+import { fetchNanoGptCatalog } from './src/catalog.js';
+import { createCuratorModalController } from './src/curator-modal.js';
+import {
+  applyAutoPaygGuard,
+  createCuratorToolbarController,
+  getOaiSettings,
+  rebuildNanoGptSelect,
+  selectNanoGptModel,
+  syncOpenAiModelList,
+} from './src/curator-sync.js';
+import { createSettingsUiController } from './src/settings-panel.js';
+import { getExtensionSettings, saveExtensionSettings } from './src/settings.js';
+
+const state = {
+  initialized: false,
+  context: null,
+  openaiMod: null,
+  settings: null,
+  catalogModels: [],
+  catalogMap: new Map(),
+  isLoading: false,
+  lastError: null,
+  fetchedAt: 0,
+  isSyncingSelect: false,
+  activeArenaRun: null,
+};
+
+let toolbarCtrl = null;
+let modalCtrl = null;
+let drawerCtrl = null;
+let settingsUiCtrl = null;
+
+function getState() {
+  return state;
+}
+
+function rebuildCatalogMap(models) {
+  const map = new Map();
+  for (const m of models) {
+    if (m?.id) map.set(m.id, m);
+  }
+  state.catalogMap = map;
+}
+
+function syncSelectAndGuard({ rebuildSelect = true, runGuard = true } = {}) {
+  const doc = globalThis.document;
+  const oai = getOaiSettings(state.context, state.openaiMod);
+  const selectEl = doc?.getElementById?.('model_nanogpt_select');
+  const activeModelId = oai?.nanogpt_model || selectEl?.value || '';
+
+  if (state.catalogModels.length > 0 && state.openaiMod) {
+    syncOpenAiModelList(state.openaiMod, state.catalogModels);
+  }
+
+  if (rebuildSelect && selectEl && state.catalogModels.length > 0) {
+    state.isSyncingSelect = true;
+    try {
+      rebuildNanoGptSelect({
+        selectEl,
+        catalogModels: state.catalogModels,
+        catalogMap: state.catalogMap,
+        settings: state.settings,
+        activeModelId,
+      });
+    } finally {
+      state.isSyncingSelect = false;
+    }
+  }
+
+  if (runGuard && activeModelId) {
+    applyAutoPaygGuard({
+      modelId: activeModelId,
+      catalogMap: state.catalogMap,
+      settings: state.settings,
+      context: state.context,
+      openaiMod: state.openaiMod,
+      doc,
+    });
+  }
+
+  toolbarCtrl?.render();
+  settingsUiCtrl?.render();
+  if (modalCtrl?.isOpen()) {
+    modalCtrl.render();
+  }
+}
+
+async function refreshCatalog(forceRefresh = false) {
+  if (state.isLoading) return;
+  state.isLoading = true;
+  state.lastError = null;
+  toolbarCtrl?.render();
+
+  try {
+    const result = await fetchNanoGptCatalog({ forceRefresh });
+    state.catalogModels = result.models;
+    state.fetchedAt = result.fetchedAt;
+    state.lastError = result.error;
+    rebuildCatalogMap(result.models);
+  } catch (err) {
+    state.lastError = err?.message || String(err);
+  } finally {
+    state.isLoading = false;
+    syncSelectAndGuard({ rebuildSelect: true, runGuard: true });
+  }
+}
+
+function handleModelSelectionChange(newModelId) {
+  if (state.isSyncingSelect) return;
+  const oai = getOaiSettings(state.context, state.openaiMod);
+  const selectEl = globalThis.document?.getElementById?.('model_nanogpt_select');
+  const modelId = newModelId || selectEl?.value || oai?.nanogpt_model || '';
+
+  if (oai && modelId) {
+    oai.nanogpt_model = modelId;
+  }
+
+  applyAutoPaygGuard({
+    modelId,
+    catalogMap: state.catalogMap,
+    settings: state.settings,
+    context: state.context,
+    openaiMod: state.openaiMod,
+    doc: globalThis.document,
+  });
+
+  toolbarCtrl?.render();
+  if (modalCtrl?.isOpen()) {
+    modalCtrl.render();
+  }
+}
+
+function handleSelectModelFromUi(modelId) {
+  state.isSyncingSelect = true;
+  try {
+    selectNanoGptModel({
+      modelId,
+      catalogMap: state.catalogMap,
+      settings: state.settings,
+      context: state.context,
+      openaiMod: state.openaiMod,
+      doc: globalThis.document,
+    });
+  } finally {
+    state.isSyncingSelect = false;
+  }
+  syncSelectAndGuard({ rebuildSelect: true, runGuard: true });
+}
+
+async function handleLaunchArena(customModels = null) {
+  const lineup =
+    Array.isArray(customModels) && customModels.length >= 2
+      ? customModels
+      : state.settings.arenaModels;
+
+  if (!Array.isArray(lineup) || lineup.length < 2) {
+    drawerCtrl?.showToast('Pick 2–4 models in NanoGPT Curator to run Parallel Arena.');
+    modalCtrl?.open();
+    return null;
+  }
+
+  try {
+    const { runState, completionPromise } = await launchParallelArenaRun({
+      modelIds: lineup,
+      catalogMap: state.catalogMap,
+      settings: state.settings,
+      context: state.context,
+      openaiMod: state.openaiMod,
+      doc: globalThis.document,
+      onUpdate(updated) {
+        drawerCtrl?.updateRun(updated);
+      },
+    });
+    state.activeArenaRun = runState;
+    drawerCtrl?.openRun(runState);
+    return { runState, completionPromise };
+  } catch (err) {
+    drawerCtrl?.showToast(`Arena error: ${err?.message || err}`);
+    return null;
+  }
+}
+
+function bindHostListeners() {
+  const doc = globalThis.document;
+  const selectEl = doc?.getElementById?.('model_nanogpt_select');
+
+  if (selectEl && !selectEl.dataset.snaBound) {
+    selectEl.dataset.snaBound = '1';
+    selectEl.addEventListener('change', () => {
+      handleModelSelectionChange(selectEl.value);
+    });
+    // Also listen via jQuery for Select2 selection events
+    if (typeof globalThis.jQuery === 'function') {
+      try {
+        globalThis.jQuery(selectEl).on('select2:select', () => {
+          handleModelSelectionChange(selectEl.value);
+        });
+      } catch {
+        // Ignore when Select2 isn't loaded
+      }
+    }
+  }
+
+  const paygCheckbox = doc?.getElementById?.('nanogpt_payg_override');
+  if (paygCheckbox && !paygCheckbox.dataset.snaBound) {
+    paygCheckbox.dataset.snaBound = '1';
+    paygCheckbox.addEventListener('change', () => {
+      const oai = getOaiSettings(state.context, state.openaiMod);
+      if (oai) {
+        oai.nanogpt_payg_override = Boolean(paygCheckbox.checked);
+      }
+      toolbarCtrl?.render();
+    });
+  }
+
+  // Listen to SillyTavern lifecycle / profile switch events
+  const eventSource = state.context?.eventSource;
+  const eventTypes = state.context?.eventTypes || {};
+  if (eventSource && typeof eventSource.on === 'function') {
+    const syncEvents = [
+      eventTypes.SETTINGS_UPDATED,
+      eventTypes.CHAT_COMPLETION_SETTINGS_READY,
+      eventTypes.CONNECTION_PROFILE_LOADED,
+      'connection_profile_loaded',
+      'oai_preset_changed_after',
+    ].filter(Boolean);
+
+    for (const evt of new Set(syncEvents)) {
+      eventSource.on(evt, () => {
+        syncSelectAndGuard({ rebuildSelect: true, runGuard: true });
+      });
+    }
+  }
+}
+
+export async function initNanoArena() {
+  if (state.initialized) return state;
+
+  const context = globalThis.SillyTavern?.getContext?.();
+  if (!context) {
+    console.warn('[NanoArena] SillyTavern.getContext() unavailable; delaying init.');
+    return null;
+  }
+
+  state.initialized = true;
+  state.context = context;
+  state.settings = getExtensionSettings(context);
+
+  try {
+    state.openaiMod = await import('/scripts/openai.js');
+  } catch (err) {
+    console.warn('[NanoArena] Could not import /scripts/openai.js:', err?.message || err);
+    state.openaiMod = null;
+  }
+
+  toolbarCtrl = createCuratorToolbarController({
+    getState,
+    onFilterChange(tier) {
+      state.settings.activeTierFilter = tier;
+      saveExtensionSettings(state.context);
+      syncSelectAndGuard({ rebuildSelect: true, runGuard: false });
+    },
+    onOpenCurator() {
+      modalCtrl?.open();
+    },
+    onRefreshCatalog() {
+      refreshCatalog(true);
+    },
+  });
+
+  modalCtrl = createCuratorModalController({
+    getState,
+    onSelectModel: handleSelectModelFromUi,
+    onSettingsChanged() {
+      syncSelectAndGuard({ rebuildSelect: true, runGuard: true });
+    },
+    onRefreshCatalog() {
+      refreshCatalog(true);
+    },
+    onLaunchArena() {
+      handleLaunchArena();
+    },
+  });
+
+  drawerCtrl = createArenaDrawerController({
+    getState,
+    async onPickWinner(runState, candId) {
+      const result = await commitArenaWinner({
+        runState,
+        chosenCandidateId: candId,
+        context: state.context,
+        settings: state.settings,
+      });
+      state.activeArenaRun = null;
+      settingsUiCtrl?.render();
+      if (modalCtrl?.isOpen()) modalCtrl.render();
+      return result;
+    },
+    onOpenCurator() {
+      modalCtrl?.open();
+    },
+  });
+
+  settingsUiCtrl = createSettingsUiController({
+    getState,
+    onSettingsChanged() {
+      syncSelectAndGuard({ rebuildSelect: true, runGuard: true });
+    },
+    onOpenCurator(tab) {
+      modalCtrl?.open(tab || null);
+    },
+    onLaunchArena() {
+      handleLaunchArena();
+    },
+    onRefreshCatalog() {
+      refreshCatalog(true);
+    },
+  });
+
+  toolbarCtrl.render();
+  settingsUiCtrl.render();
+  bindHostListeners();
+
+  // Expose safe public API for debugging, slash macros, and Playwright verification
+  globalThis.SillyTavernNanoArena = {
+    getState,
+    refreshCatalog,
+    openCurator: (tab) => modalCtrl?.open(tab || null),
+    closeCurator: () => modalCtrl?.close(),
+    selectModel: handleSelectModelFromUi,
+    launchArena: handleLaunchArena,
+    syncSelectAndGuard,
+  };
+
+  // Load dual NanoGPT catalog asynchronously
+  await refreshCatalog(false);
+  return state;
+}
+
+function bootstrap() {
+  const ctx = globalThis.SillyTavern?.getContext?.();
+  const eventSource = ctx?.eventSource;
+  const appReadyEvt = ctx?.eventTypes?.APP_READY;
+
+  if (eventSource && appReadyEvt && typeof eventSource.on === 'function') {
+    eventSource.on(appReadyEvt, () => {
+      initNanoArena();
+    });
+  }
+
+  // Also initialize if DOM is ready and APP_READY already fired (or in standalone test hosts)
+  if (globalThis.document?.readyState === 'loading') {
+    globalThis.document.addEventListener('DOMContentLoaded', () => {
+      if (!state.initialized && globalThis.SillyTavern?.getContext) {
+        initNanoArena();
+      }
+    });
+  } else if (globalThis.SillyTavern?.getContext) {
+    queueMicrotask(() => {
+      if (!state.initialized) {
+        initNanoArena();
+      }
+    });
+  }
+}
+
+bootstrap();

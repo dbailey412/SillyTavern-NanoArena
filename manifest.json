@@ -1,0 +1,11 @@
+{
+  "display_name": "NanoGPT Curator & Arena",
+  "loading_order": 50,
+  "requires": [],
+  "optional": [],
+  "js": "index.js",
+  "css": "style.css",
+  "author": "Dan Bailey",
+  "version": "1.0.0",
+  "homePage": "https://github.com/dbailey412/SillyTavern-NanoArena"
+}
