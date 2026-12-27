@@ -11,14 +11,25 @@ export function createWakeLockController({
   const activeTokens = new Set();
   let sentinel = null;
   let acquiring = false;
+  let pendingReacquire = false;
   let listenerBound = false;
 
   async function requestSentinel() {
-    if (acquiring || sentinel || activeTokens.size === 0) return;
+    if (sentinel && sentinel.released) {
+      sentinel = null;
+    }
+    if (acquiring) {
+      if (activeTokens.size > 0 && (!doc?.visibilityState || doc.visibilityState === 'visible')) {
+        pendingReacquire = true;
+      }
+      return;
+    }
+    if ((sentinel && !sentinel.released) || activeTokens.size === 0) return;
     if (!nav?.wakeLock || typeof nav.wakeLock.request !== 'function') return;
     if (doc?.visibilityState && doc.visibilityState !== 'visible') return;
 
     acquiring = true;
+    pendingReacquire = false;
     try {
       const lock = await nav.wakeLock.request('screen');
       if (activeTokens.size === 0) {
@@ -39,6 +50,15 @@ export function createWakeLockController({
       // Wake Lock rejected (e.g. low battery saver or background tab) — non-fatal
     } finally {
       acquiring = false;
+      if (
+        pendingReacquire &&
+        activeTokens.size > 0 &&
+        (!sentinel || sentinel.released) &&
+        (!doc?.visibilityState || doc.visibilityState === 'visible')
+      ) {
+        pendingReacquire = false;
+        void requestSentinel();
+      }
     }
   }
 
@@ -46,8 +66,15 @@ export function createWakeLockController({
     if (listenerBound || typeof doc?.addEventListener !== 'function') return;
     listenerBound = true;
     doc.addEventListener('visibilitychange', () => {
-      if (doc.visibilityState === 'visible' && activeTokens.size > 0 && !sentinel) {
-        void requestSentinel();
+      if (doc.visibilityState === 'visible' && activeTokens.size > 0) {
+        if (sentinel && sentinel.released) {
+          sentinel = null;
+        }
+        if (acquiring) {
+          pendingReacquire = true;
+        } else if (!sentinel) {
+          void requestSentinel();
+        }
       }
     });
   }

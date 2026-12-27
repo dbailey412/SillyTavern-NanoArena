@@ -5,6 +5,7 @@ import {
 } from './catalog.js';
 import { EXTENSION_VERSION, MAX_ARENA_MODELS, MIN_ARENA_MODELS } from './constants.js';
 import { getOaiSettings } from './curator-sync.js';
+import { sharedOverlayDismiss } from './overlay-dismiss.js';
 import {
   DISPLAY_REGEX_INFO_TEXT,
   analyzeLineupPresets,
@@ -42,10 +43,13 @@ function escapeHtml(str) {
 
 export function createCuratorModalController({
   getState,
+  getResumableArena = null,
   onSelectModel,
   onSettingsChanged,
   onRefreshCatalog,
   onLaunchArena,
+  onResumeArena = null,
+  onDiscardSavedArena = null,
   onSelfUpdate,
   doc = globalThis.document,
 }) {
@@ -85,6 +89,7 @@ export function createCuratorModalController({
         </header>
 
         <div class="sna-modal-scroll" data-sna-role="modal-scroll">
+          <div class="sna-resume-banner-wrap sna-hidden" data-sna-slot="resume-banner"></div>
           <div class="sna-arena-bar-wrap">
             <div class="sna-arena-bar" data-sna-slot="arena-bar"></div>
           </div>
@@ -240,6 +245,11 @@ export function createCuratorModalController({
       presetBuilderModelId = activeModelId;
     }
     const available = listAvailablePresets(openaiMod, doc);
+    const availableSet = new Set(available);
+    // Drop any deleted/renamed presets from prior opens
+    for (const p of [...presetBuilderSelected]) {
+      if (!availableSet.has(p)) presetBuilderSelected.delete(p);
+    }
     if (presetBuilderSelected.size === 0 && available.length > 0) {
       for (const name of available.slice(0, Math.min(3, available.length))) {
         presetBuilderSelected.add(name);
@@ -258,6 +268,15 @@ export function createCuratorModalController({
 
     if (action === 'close') {
       close();
+      return;
+    }
+    if (action === 'resume-arena') {
+      onResumeArena?.();
+      return;
+    }
+    if (action === 'discard-saved-arena') {
+      onDiscardSavedArena?.();
+      renderResumeBanner();
       return;
     }
     if (action === 'refresh') {
@@ -356,10 +375,12 @@ export function createCuratorModalController({
     if (action === 'apply-preset-builder' || action === 'run-preset-builder') {
       const chosenPresets = [...presetBuilderSelected].slice(0, MAX_ARENA_MODELS);
       if (presetBuilderModelId && chosenPresets.length >= MIN_ARENA_MODELS) {
+        // Keep every explicitly chosen preset pinned as a non-null string so Turn 2 never
+        // collapses after `autoAdoptWinningPreset` switches active preset!
         const nextSlots = chosenPresets.map((pName, idx) => ({
           id: `pa-slot-${idx}-${Date.now().toString(36)}`,
           modelId: presetBuilderModelId,
-          presetName: pName === activePreset ? null : pName,
+          presetName: pName,
         }));
         setArenaSlots(settings, nextSlots, activePreset);
         saveExtensionSettings(context);
@@ -404,9 +425,10 @@ export function createCuratorModalController({
         selectedModelId: activeModelId,
         includeHidden: false,
       });
+      const favSet = new Set(settings.favorites || []);
       const hiddenSet = new Set(settings.hiddenModels);
       for (const m of visible) {
-        if (m.id !== activeModelId) hiddenSet.add(m.id);
+        if (m.id !== activeModelId && !favSet.has(m.id)) hiddenSet.add(m.id);
       }
       settings.hiddenModels = [...hiddenSet];
       saveExtensionSettings(context);
@@ -482,7 +504,8 @@ export function createCuratorModalController({
       for (const m of catalogModels || []) {
         if (favSet.has(m.id)) pushModelOpt(m.id, `★ ${m.name} (${m.tier.toUpperCase()})`);
       }
-      for (const m of (catalogModels || []).slice(0, 60)) {
+      for (const m of catalogModels || []) {
+        if (m.isNonRpUtility && !favSet.has(m.id) && m.id !== activeModelId) continue;
         pushModelOpt(m.id, `${m.name} (${m.tier.toUpperCase()})`);
       }
       if (presetBuilderModelId && !seenModelIds.has(presetBuilderModelId)) {
@@ -1033,6 +1056,52 @@ export function createCuratorModalController({
     `;
   }
 
+  function renderResumeBanner() {
+    if (!backdropEl) return;
+    const slot = backdropEl.querySelector('[data-sna-slot="resume-banner"]');
+    if (!slot) return;
+
+    const info = typeof getResumableArena === 'function' ? getResumableArena() : null;
+    if (!info?.hasResumable) {
+      slot.classList.add('sna-hidden');
+      slot.innerHTML = '';
+      return;
+    }
+
+    const detail =
+      info.streamingCount > 0
+        ? `${info.readyCount} ready · ${info.streamingCount} streaming`
+        : `${info.readyCount} ready`;
+    const sourceHint =
+      info.source === 'storage'
+        ? 'Recovered from saved snapshot'
+        : info.streamingCount > 0
+          ? 'Streams running in background'
+          : 'Uncommitted Arena results';
+
+    slot.classList.remove('sna-hidden');
+    slot.innerHTML = `
+      <div class="sna-resume-banner" data-sna-role="resume-arena-banner">
+        <button
+          type="button"
+          class="sna-btn sna-btn-primary sna-resume-banner-btn"
+          data-sna-modal-action="resume-arena"
+          data-sna-role="resume-arena-btn"
+        >↩ Resume Last Arena (${escapeHtml(detail)})</button>
+        <div class="sna-resume-banner-meta">
+          <span class="sna-muted">${escapeHtml(sourceHint)}</span>
+          <button
+            type="button"
+            class="sna-btn sna-btn-xs sna-btn-ghost"
+            data-sna-modal-action="discard-saved-arena"
+            data-sna-role="discard-saved-arena-btn"
+            title="Discard saved Arena results for this chat"
+          >🗑 Discard</button>
+        </div>
+      </div>
+    `;
+  }
+
   function renderHeaderButtons() {
     if (!backdropEl) return;
     const updBtn = backdropEl.querySelector('[data-sna-role="modal-update-btn"]');
@@ -1047,6 +1116,7 @@ export function createCuratorModalController({
     if (!isOpen) return;
     ensureModal();
     renderHeaderButtons();
+    renderResumeBanner();
     renderArenaBar();
     renderTabsAndToggles();
     renderList();
@@ -1057,12 +1127,14 @@ export function createCuratorModalController({
     if (initialTab) activeTab = initialTab;
     isOpen = true;
     backdropEl.classList.remove('sna-hidden');
+    sharedOverlayDismiss.push('curator-modal', () => close());
     renderAll();
   }
 
   function close() {
     isOpen = false;
     presetBuilderOpen = false;
+    sharedOverlayDismiss.remove('curator-modal');
     backdropEl?.classList.add('sna-hidden');
   }
 

@@ -1,4 +1,10 @@
-import { applyAiOutputRegex, buildSwipeCommitData, countWords } from './arena-runner.js';
+import {
+  applyAiOutputRegex,
+  buildSwipeCommitData,
+  countWords,
+  resolveArenaReplaceMessageIndex,
+} from './arena-runner.js';
+import { applyPresetOutputRegexes } from './preset-assembler.js';
 
 export const JOINERS = ['\n\n', '\n', ' '];
 export const JOINER_LABELS = {
@@ -56,7 +62,8 @@ export function splitParagraphs(text) {
 
 /**
  * Separate spoken dialogue (`"..."`, `“...”`, `«...»`) from narration/action blocks,
- * preserving paragraph boundaries via `defaultJoiner`.
+ * stashing `<...>` HTML tags first so HUD markup attributes (e.g. `<details class="dem-card">`)
+ * are never shattered by dialogue quote matching.
  */
 export function splitDialogue(text) {
   const paragraphs = splitParagraphs(text);
@@ -64,31 +71,39 @@ export function splitDialogue(text) {
   const quoteRe = /("[^"\n]+?"|“[^”\n]+?”|«[^»\n]+?»)/g;
 
   for (const para of paragraphs) {
-    const raw = para.text;
+    const stashedTags = [];
+    const masked = para.text.replace(/<[^>]+>/g, (tag) => {
+      const idx = stashedTags.length;
+      stashedTags.push(tag);
+      return `\uE005TAG${idx}\uE006`;
+    });
+    const restoreTags = (s) =>
+      s.replace(/\uE005TAG(\d+)\uE006/g, (_, idxStr) => stashedTags[Number(idxStr)] || '');
+
     const paraSegments = [];
     let lastIndex = 0;
     quoteRe.lastIndex = 0;
     let match;
 
-    while ((match = quoteRe.exec(raw)) !== null) {
-      const before = raw.slice(lastIndex, match.index).trim();
+    while ((match = quoteRe.exec(masked)) !== null) {
+      const before = restoreTags(masked.slice(lastIndex, match.index)).trim();
       if (before) {
         paraSegments.push({ kind: 'narration', text: before });
       }
-      const spoken = match[0].trim();
+      const spoken = restoreTags(match[0]).trim();
       if (spoken) {
         paraSegments.push({ kind: 'dialogue', text: spoken });
       }
       lastIndex = match.index + match[0].length;
     }
 
-    const tail = raw.slice(lastIndex).trim();
+    const tail = restoreTags(masked.slice(lastIndex)).trim();
     if (tail) {
       paraSegments.push({ kind: 'narration', text: tail });
     }
 
     if (paraSegments.length === 0) {
-      paraSegments.push({ kind: 'narration', text: raw });
+      paraSegments.push({ kind: 'narration', text: para.text });
     }
 
     paraSegments.forEach((seg, idx) => {
@@ -246,11 +261,17 @@ export function assembleStitchBlocks(blocks) {
 }
 
 /**
- * Build normalized donor descriptors from an Arena `runState`, honoring Blind Mode labels.
+ * Build normalized donor descriptors from an Arena `runState`, honoring Blind Mode labels
+ * and cleaning raw donor text through permanent preset `AI_OUTPUT` regexes (e.g. stripping `<thinking>`).
  */
-export function buildDonorsFromArenaRun(runState) {
+export function buildDonorsFromArenaRun(runState, { context = null } = {}) {
   if (!runState || !Array.isArray(runState.candidates)) return [];
   const isBlindMasked = Boolean(runState.wasBlind && !runState.revealed);
+  const substituteParams =
+    typeof context?.substituteParams === 'function'
+      ? (s) => context.substituteParams(s)
+      : null;
+
   return runState.candidates
     .filter((c) => c.status === 'done' && typeof c.content === 'string' && c.content.trim())
     .map((c, idx) => {
@@ -258,6 +279,20 @@ export function buildDonorsFromArenaRun(runState) {
       const baseLabel = c.modelName || c.modelId;
       const revealedLabel =
         runState.hasMixedPresets && presetName ? `${baseLabel} · ${presetName}` : baseLabel;
+
+      let cleanedText = c.content;
+      if (
+        c.presetObj &&
+        Array.isArray(c.presetObj?.extensions?.regex_scripts) &&
+        c.presetObj.extensions.regex_scripts.length > 0
+      ) {
+        cleanedText = applyPresetOutputRegexes(cleanedText, {
+          presetObj: c.presetObj,
+          forDisplayOnly: false,
+          substituteParams,
+        });
+      }
+
       return {
         id: c.id,
         modelId: c.modelId,
@@ -265,7 +300,7 @@ export function buildDonorsFromArenaRun(runState) {
         label: isBlindMasked ? `Candidate ${c.letter}` : revealedLabel,
         shortBadge: c.letter || String(idx + 1),
         tier: c.tier || 'unknown',
-        text: c.content,
+        text: cleanedText,
         colorIndex: idx % 4,
       };
     });
@@ -557,6 +592,44 @@ export function createStitchSession({ donors = [], granularity = 'paragraphs', i
       recomputeDonorBlocks();
     },
 
+    /**
+     * Append newly finished Arena donors (or refresh donor metadata/text) WITHOUT resetting
+     * the user's in-progress stitched blocks or undo history!
+     */
+    addOrUpdateDonors(incomingDonors) {
+      if (!Array.isArray(incomingDonors) || incomingDonors.length === 0) return;
+      const existingById = new Map(state.donors.map((d) => [d.id, d]));
+      for (let i = 0; i < incomingDonors.length; i++) {
+        const d = incomingDonors[i];
+        if (!d?.id) continue;
+        const existing = existingById.get(d.id);
+        if (existing) {
+          existing.label = d.label || existing.label;
+          existing.shortBadge = d.shortBadge || existing.shortBadge;
+          existing.modelId = d.modelId || existing.modelId;
+          existing.presetName = d.presetName || existing.presetName || '';
+          existing.tier = d.tier || existing.tier;
+          if (typeof d.text === 'string' && d.text.trim()) {
+            existing.text = d.text;
+          }
+        } else {
+          const added = {
+            id: d.id,
+            modelId: d.modelId || d.id,
+            presetName: d.presetName || '',
+            label: d.label || `Source ${state.donors.length + 1}`,
+            shortBadge: d.shortBadge || String(state.donors.length + 1),
+            tier: d.tier || 'unknown',
+            text: String(d.text || ''),
+            colorIndex: Number.isInteger(d.colorIndex) ? d.colorIndex : state.donors.length % 4,
+          };
+          state.donors.push(added);
+          existingById.set(added.id, added);
+        }
+      }
+      recomputeDonorBlocks();
+    },
+
     useAsBase(donorIdOrIndex) {
       const donor =
         typeof donorIdOrIndex === 'number'
@@ -753,12 +826,25 @@ export async function commitArenaStitchedResult({
     throw new Error('Stitched draft is empty.');
   }
 
+  if (
+    runState?.chatId !== null &&
+    runState?.chatId !== undefined &&
+    context?.chatId !== null &&
+    context?.chatId !== undefined &&
+    String(runState.chatId) !== String(context.chatId)
+  ) {
+    throw new Error(
+      'Active chat changed since this Arena run started. Switch back to that chat to commit.',
+    );
+  }
+
   const baseCommit = await buildSwipeCommitData({
     candidates: runState.candidates,
     chosenCandidateId: runState.candidates.find((c) => c.status === 'done')?.id,
     source: runState.source,
     characterName: context?.name2 || 'Assistant',
     regexTransform,
+    context,
   });
 
   const processedStitched = await regexTransform(cleanText);
@@ -799,30 +885,28 @@ export async function commitArenaStitchedResult({
   };
 
   if (Array.isArray(context?.chat)) {
-    const lastIdx = context.chat.length - 1;
-    const lastMsg = lastIdx >= 0 ? context.chat[lastIdx] : null;
-    const replacingAssistant =
-      !runState.submittedUserMessage && lastMsg && !lastMsg.is_user && !lastMsg.is_system;
+    const replaceIdx = resolveArenaReplaceMessageIndex(context.chat, runState);
 
-    if (replacingAssistant) {
+    if (replaceIdx >= 0) {
+      const targetMsg = context.chat[replaceIdx];
       const existingSwipes =
-        Array.isArray(lastMsg.swipes) && lastMsg.swipes.length > 0
-          ? [...lastMsg.swipes]
-          : [lastMsg.mes || ''];
-      const existingInfo = Array.isArray(lastMsg.swipe_info)
-        ? [...lastMsg.swipe_info]
+        Array.isArray(targetMsg.swipes) && targetMsg.swipes.length > 0
+          ? [...targetMsg.swipes]
+          : [targetMsg.mes || ''];
+      const existingInfo = Array.isArray(targetMsg.swipe_info)
+        ? [...targetMsg.swipe_info]
         : existingSwipes.map(() => ({
-            send_date: lastMsg.send_date || nowIso,
+            send_date: targetMsg.send_date || nowIso,
             extra: {},
           }));
 
       const baseOffset = existingSwipes.length;
-      lastMsg.swipes = [...existingSwipes, ...swipes];
-      lastMsg.swipe_info = [...existingInfo, ...swipeInfo];
-      lastMsg.swipe_id = baseOffset + stitchedIdx;
-      lastMsg.mes = processedStitched;
-      lastMsg.send_date = nowIso;
-      lastMsg.extra = { ...(lastMsg.extra || {}), ...message.extra };
+      targetMsg.swipes = [...existingSwipes, ...swipes];
+      targetMsg.swipe_info = [...existingInfo, ...swipeInfo];
+      targetMsg.swipe_id = baseOffset + stitchedIdx;
+      targetMsg.mes = processedStitched;
+      targetMsg.send_date = nowIso;
+      targetMsg.extra = { ...(targetMsg.extra || {}), ...message.extra };
 
       if (typeof context.saveChat === 'function') {
         await context.saveChat();
@@ -831,7 +915,10 @@ export async function commitArenaStitchedResult({
         await context.reloadCurrentChat();
       }
       if (context?.eventSource?.emit && context?.eventTypes?.MESSAGE_SWIPED) {
-        await context.eventSource.emit(context.eventTypes.MESSAGE_SWIPED, lastIdx);
+        await context.eventSource.emit(context.eventTypes.MESSAGE_SWIPED, replaceIdx);
+      }
+      if (context?.eventSource?.emit && context?.eventTypes?.CHARACTER_MESSAGE_RENDERED) {
+        await context.eventSource.emit(context.eventTypes.CHARACTER_MESSAGE_RENDERED, replaceIdx);
       }
     } else {
       context.chat.push(message);
@@ -846,6 +933,9 @@ export async function commitArenaStitchedResult({
       }
       if (context?.eventSource?.emit && context?.eventTypes?.MESSAGE_RECEIVED) {
         await context.eventSource.emit(context.eventTypes.MESSAGE_RECEIVED, newIdx);
+      }
+      if (context?.eventSource?.emit && context?.eventTypes?.CHARACTER_MESSAGE_RENDERED) {
+        await context.eventSource.emit(context.eventTypes.CHARACTER_MESSAGE_RENDERED, newIdx);
       }
     }
   } else if (typeof context?.saveChat === 'function') {
@@ -870,6 +960,8 @@ export async function commitSwipesStitchedResult({
   donorIds = [],
   cleanupUnused = false,
   context,
+  expectedChatId = null,
+  expectedMessageRef = null,
   regexTransform = applyAiOutputRegex,
 }) {
   const cleanText = String(stitchedText || '').trim();
@@ -877,11 +969,41 @@ export async function commitSwipesStitchedResult({
     throw new Error('Stitched draft is empty.');
   }
 
-  if (!Array.isArray(context?.chat) || messageIndex < 0 || messageIndex >= context.chat.length) {
+  if (
+    expectedChatId !== null &&
+    expectedChatId !== undefined &&
+    context?.chatId !== null &&
+    context?.chatId !== undefined &&
+    String(expectedChatId) !== String(context.chatId)
+  ) {
+    throw new Error('Active chat changed since Stitch opened. Switch back before saving.');
+  }
+
+  if (!Array.isArray(context?.chat)) {
     throw new Error('Target assistant message not found in chat.');
   }
 
-  const msg = context.chat[messageIndex];
+  let resolvedIndex = messageIndex;
+  if (expectedMessageRef) {
+    if (
+      typeof resolvedIndex === 'number' &&
+      resolvedIndex >= 0 &&
+      context.chat[resolvedIndex] === expectedMessageRef
+    ) {
+      // Exact match
+    } else {
+      resolvedIndex = context.chat.indexOf(expectedMessageRef);
+    }
+  }
+
+  if (resolvedIndex < 0 || resolvedIndex >= context.chat.length) {
+    throw new Error('Target assistant message not found in chat.');
+  }
+
+  const msg = context.chat[resolvedIndex];
+  if (!msg || msg.is_user || msg.is_system) {
+    throw new Error('Target message is not an assistant reply.');
+  }
   const processed = await regexTransform(cleanText);
   const nowIso = new Date().toISOString();
   const uniqueDonors = [...new Set(donorIds.filter(Boolean))];
@@ -928,11 +1050,14 @@ export async function commitSwipesStitchedResult({
     await context.reloadCurrentChat();
   }
   if (context?.eventSource?.emit && context?.eventTypes?.MESSAGE_SWIPED) {
-    await context.eventSource.emit(context.eventTypes.MESSAGE_SWIPED, messageIndex);
+    await context.eventSource.emit(context.eventTypes.MESSAGE_SWIPED, resolvedIndex);
+  }
+  if (context?.eventSource?.emit && context?.eventTypes?.CHARACTER_MESSAGE_RENDERED) {
+    await context.eventSource.emit(context.eventTypes.CHARACTER_MESSAGE_RENDERED, resolvedIndex);
   }
 
   return {
-    messageIndex,
+    messageIndex: resolvedIndex,
     swipeId: msg.swipe_id,
     swipeCount: msg.swipes.length,
     cleanedUp: Boolean(cleanupUnused),

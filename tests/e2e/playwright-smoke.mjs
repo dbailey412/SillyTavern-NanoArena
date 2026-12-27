@@ -123,26 +123,31 @@ function buildMockHostHtml() {
   <link rel="stylesheet" href="/scripts/extensions/third-party/SillyTavern-NanoArena/style.css" />
   <style>
     body { margin: 0; padding: 12px; background: #0d1117; color: #e6edf3; font-family: sans-serif; }
-    #chat { min-height: 120px; border: 1px solid #30363d; padding: 8px; margin-bottom: 12px; }
+    #sheld { display: flex; flex-direction: column; margin-bottom: 12px; }
+    #chat { min-height: 120px; border: 1px solid #30363d; padding: 8px; margin-bottom: 8px; }
     .mes { padding: 6px 8px; margin-bottom: 6px; border-radius: 6px; background: #161b22; }
-    #send_form { display: flex; gap: 6px; align-items: center; margin-bottom: 12px; }
+    #send_form { display: flex; gap: 6px; align-items: center; }
     #send_textarea { flex: 1; min-height: 44px; }
     #rightSendForm { display: flex; align-items: center; gap: 4px; }
     #nanogpt_form { padding: 10px; border: 1px solid #30363d; border-radius: 8px; margin-bottom: 12px; }
     #model_nanogpt_select { width: 100%; min-height: 38px; margin-bottom: 8px; }
+    .inline-drawer-content { display: none; }
+    .inline-drawer-content.open { display: block; }
   </style>
 </head>
 <body>
-  <div id="chat"></div>
+  <div id="sheld">
+    <div id="chat"></div>
 
-  <div id="send_form">
-    <div id="leftSendForm">
-      <button id="gg_menu_button" class="gg-button" type="button">Legacy GG</button>
-    </div>
-    <textarea id="send_textarea" placeholder="Type RP message..."></textarea>
-    <div id="rightSendForm">
-      <button id="send_but" type="button">Send</button>
-    </div>
+    <form id="send_form">
+      <div id="leftSendForm">
+        <button id="gg_menu_button" class="gg-button" type="button">Legacy GG</button>
+      </div>
+      <textarea id="send_textarea" placeholder="Type RP message..."></textarea>
+      <div id="rightSendForm">
+        <button id="send_but" type="button">Send</button>
+      </div>
+    </form>
   </div>
 
   <div id="nanogpt_form" data-source="nanogpt">
@@ -173,11 +178,22 @@ function buildMockHostHtml() {
 
     window.__openaiMod = openaiMod;
     window.__unauthorizedChatMutations = [];
+    window.__unauthorizedSheldMutations = [];
     window.__saveChatCalls = 0;
     window.__singleModelPrompts = [];
     window.__adoptedPresets = [];
 
+    // Simulate SillyTavern's native delegated .inline-drawer-toggle handler!
+    document.addEventListener('click', (ev) => {
+      const toggle = ev.target.closest('.inline-drawer-toggle');
+      if (!toggle) return;
+      const drawer = toggle.closest('.inline-drawer');
+      const content = drawer?.querySelector('.inline-drawer-content');
+      if (content) content.classList.toggle('open');
+    });
+
     const chatEl = document.getElementById('chat');
+    const sheldEl = document.getElementById('sheld');
     const chatObserver = new MutationObserver((records) => {
       for (const rec of records) {
         for (const node of rec.addedNodes) {
@@ -195,6 +211,21 @@ function buildMockHostHtml() {
       }
     });
     chatObserver.observe(chatEl, { childList: true });
+
+    const sheldObserver = new MutationObserver((records) => {
+      for (const rec of records) {
+        for (const node of rec.addedNodes) {
+          if (node.nodeType === 1) {
+            window.__unauthorizedSheldMutations.push({
+              tag: node.tagName,
+              className: node.className,
+              id: node.id,
+            });
+          }
+        }
+      }
+    });
+    sheldObserver.observe(sheldEl, { childList: true });
 
     const listeners = new Map();
     const eventSource = {
@@ -224,6 +255,7 @@ function buildMockHostHtml() {
       CHAT_COMPLETION_PROMPT_READY: 'chat_completion_prompt_ready',
       USER_MESSAGE_RENDERED: 'user_message_rendered',
       MESSAGE_RECEIVED: 'message_received',
+      CHARACTER_MESSAGE_RENDERED: 'character_message_rendered',
       MESSAGE_SWIPED: 'message_swiped',
       SETTINGS_UPDATED: 'settings_updated',
       CHAT_COMPLETION_SETTINGS_READY: 'chat_completion_settings_ready',
@@ -240,18 +272,23 @@ function buildMockHostHtml() {
       div.className = 'mes';
       div.dataset.nativeMes = '1';
       div.dataset.isUser = String(Boolean(msg.is_user));
-      div.textContent = msg.name + ': ' + msg.mes;
+      const mesText = document.createElement('div');
+      mesText.className = 'mes_text';
+      mesText.innerHTML = msg.name + ': <q>' + String(msg.mes || '').replace(/</g, '&lt;') + '</q>';
+      div.appendChild(mesText);
       chatEl.appendChild(div);
     }
 
     addOneMessage(chat[0]);
 
     const context = {
+      chatId: 'mock-chat-1',
       name1: 'Dan',
       name2: 'Megumin',
       chat,
       chatCompletionSettings: openaiMod.oai_settings,
       extensionSettings: { disabledExtensions: [] },
+      powerUserSettings: { send_on_enter: true },
       eventSource,
       eventTypes,
       getRequestHeaders() {
@@ -442,7 +479,7 @@ function startMockServer() {
             {
               findRegex: '/<scene_plan>([\\\\s\\\\S]*?)<\\\\/scene_plan>/gi',
               replaceString:
-                '<style>.dem-card{background:rgb(51, 40, 78);/* Unfold HUD */color:rgb(236, 229, 218);padding:8px;border-radius:10px;}</style><details class="dem-card" open><summary>Scene Plan</summary><div class="dem-card__body">$1</div></details>',
+                '<style>.mes_text q{color:rgb(255, 0, 128);}.dem-card{background:rgb(51, 40, 78);/* Unfold HUD */color:rgb(236, 229, 218);padding:8px;border-radius:10px;}</style><details class="dem-card" open><summary>Scene Plan</summary><div class="dem-card__body">$1</div></details>',
               placement: [2],
               disabled: false,
               markdownOnly: true,
@@ -540,7 +577,16 @@ function startMockServer() {
       });
 
       let chunks;
-      if (isRevise) {
+      let reasoningChunks = [];
+      let delay = isRevise || isExpand ? 35 : 90;
+      const lastUserText = String(body.messages?.[body.messages.length - 1]?.content || '');
+
+      if (isRevise && lastUserText.includes('ONLY_REASON_THEN_WAIT')) {
+        // Simulates reasoning-only SSE deltas (for H2 abort/stop test)
+        reasoningChunks = ['Thinking step 1... ', 'Thinking step 2... ', 'Thinking step 3... '];
+        chunks = ['Final text after long thinking.'];
+        delay = 140;
+      } else if (isRevise) {
         chunks = [
           `[STRIP_ME] *Eyes softening warmly*, `,
           `"Here is the surgically revised reply `,
@@ -567,21 +613,43 @@ function startMockServer() {
           `*Deus Ex Machina crisp scene.*\n\n`,
           `"Deus tactical response."`,
         ];
-      } else {
+      } else if (body.model === 'anthropic/claude-sonnet-4' && lastUserText.includes('SLOW_SIBLING_TEST')) {
+        // Slow streaming Card C while Card A finishes early (tests C1 zero-thrash streaming!)
         chunks = [
-          `[STRIP_ME] Opening paragraph from ${body.model}.\n\n`,
+          'Slow chunk 1... ',
+          'Slow chunk 2... ',
+          'Slow chunk 3... ',
+          'Slow chunk 4... ',
+          'Slow chunk 5... ',
+          'Slow chunk 6 done!',
+        ];
+        delay = 140;
+      } else {
+        reasoningChunks = ['Initial planning thought for ' + body.model];
+        chunks = [
+          `[STRIP_ME] Opening paragraph from ${body.model}.\n\nLine 2.\n\nLine 3.\n\nLine 4.\n\nLine 5.\n\nLine 6.\n\nLine 7.\n\nLine 8.\n\nLine 9.\n\nLine 10.\n\n`,
           `"Second paragraph dialogue from `,
           `${body.model}!"`,
         ];
+        if (lastUserText.includes('SLOW_SIBLING_TEST')) delay = 25;
       }
 
-      const delay = isRevise || isExpand ? 35 : 90;
-      for (const piece of chunks) {
+      for (const rPiece of reasoningChunks) {
+        if (res.writableEnded) break;
         await new Promise((r) => setTimeout(r, delay));
+        if (res.writableEnded) break;
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: rPiece } }] })}\n\n`);
+      }
+      for (const piece of chunks) {
+        if (res.writableEnded) break;
+        await new Promise((r) => setTimeout(r, delay));
+        if (res.writableEnded) break;
         res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: piece } }] })}\n\n`);
       }
-      res.write('data: [DONE]\n\n');
-      res.end();
+      if (!res.writableEnded) {
+        res.write('data: [DONE]\n\n');
+        res.end();
+      }
       return;
     }
 
@@ -662,6 +730,9 @@ async function runSmokeTest() {
       }
     });
 
+    await page.route('https://raw.githubusercontent.com/dbailey412/Preset-Auto-Guard/main/manifest.json', (route) => {
+      route.fulfill({ status: 200, contentType: 'application/json', body: '{}' });
+    });
     await page.route('https://nano-gpt.com/api/subscription/v1/models', (route) => {
       route.fulfill({
         status: 200,
@@ -730,19 +801,34 @@ async function runSmokeTest() {
     assert.equal(subState.setting, false);
     assert.equal(subState.checkbox, false);
 
-    // 3. Verify Composer Steering Bar is mounted OUTSIDE #chat (above #send_form)
+    // 3. [M5] Verify Composer Steering Bar mounts INSIDE #send_form (ZERO #chat and ZERO #sheld sibling mutations!)
     const steeringMount = await page.evaluate(() => {
       const bar = document.querySelector('[data-sna-component="steering-bar"]');
       const chat = document.getElementById('chat');
+      const sendForm = document.getElementById('send_form');
       return {
         exists: Boolean(bar),
         insideChat: Boolean(bar && chat.contains(bar)),
-        nextSiblingId: bar?.nextElementSibling?.id || '',
+        insideSendForm: Boolean(bar && sendForm.contains(bar)),
+        sheldMutations: window.__unauthorizedSheldMutations,
       };
     });
     assert.equal(steeringMount.exists, true);
     assert.equal(steeringMount.insideChat, false, 'Steering Bar must NEVER be inside #chat');
-    assert.equal(steeringMount.nextSiblingId, 'send_form');
+    assert.equal(steeringMount.insideSendForm, true, 'Steering Bar must mount inside #send_form');
+    assert.deepEqual(steeringMount.sheldMutations, [], 'Must NEVER mutate #sheld children');
+
+    // 3b. [M5] Verify .inline-drawer-toggle opens settings drawer cleanly without double-toggle conflict
+    await page.click('.sna-settings-drawer .inline-drawer-toggle');
+    const drawerOpenCheck = await page.evaluate(() => {
+      const content = document.querySelector('.sna-settings-drawer .inline-drawer-content');
+      return {
+        hasOpen: content.classList.contains('open'),
+        display: getComputedStyle(content).display,
+      };
+    });
+    assert.equal(drawerOpenCheck.hasOpen, true);
+    assert.equal(drawerOpenCheck.display, 'block', '.inline-drawer-toggle must open cleanly via native handler');
 
     // 4. Test Expand Outline + Restore Undo + Silent Send
     await page.fill('#send_textarea', 'enter tavern in rain');
@@ -822,6 +908,14 @@ async function runSmokeTest() {
     // Verify per-slot reasoning selector up top in Arena Lineup: set Slot #1 (DeepSeek V4 Flash) to 'high'!
     await page.selectOption('[data-sna-role="slot-reasoning-select"] >> nth=0', 'high');
 
+    // [N1] Verify `.sna-slot-x` touch target >= 40px on mobile
+    const slotXRect = await page.evaluate(() => {
+      const el = document.querySelector('.sna-slot-x');
+      const r = el.getBoundingClientRect();
+      return { width: r.width, height: r.height };
+    });
+    assert.ok(slotXRect.width >= 40 && slotXRect.height >= 40, `Expected .sna-slot-x >= 40px, got ${slotXRect.width}x${slotXRect.height}`);
+
     // Verify collapsible `⚔️ Arena Lineup (3/4)` toggle collapses & re-expands slot list cleanly
     await page.click('[data-sna-component="curator-modal"] button[data-sna-modal-action="toggle-lineup-collapse"]');
     const collapsedHidden = await page.evaluate(() =>
@@ -835,13 +929,28 @@ async function runSmokeTest() {
     assert.equal(expandedHidden, false, 'Tapping Arena Lineup header again should expand slot rows');
 
     await page.check('[data-sna-component="curator-modal"] input[data-sna-toggle="blindMode"]');
-    await page.click('[data-sna-component="curator-modal"] button[data-sna-modal-action="close"]');
+    // [N2] Test Escape key closes Curator Modal cleanly!
+    await page.keyboard.press('Escape');
+    await page.waitForSelector('[data-sna-component="curator-modal"]', { state: 'hidden' });
 
-    // 6. Set a 1-turn Director Note via Steering Bar, tap chat-bar `⚔️3` (opens Curator & Lineup!), then launch 3-model Parallel Arena!
+    // 6. [C4] Type 1-turn Director Note via `pressSequentially` (proves keystroke 1 NEVER destroys input or drops focus!)
     await page.click('[data-sna-steer-action="toggle-note"]');
-    await page.fill('[data-sna-role="director-note-input"]', 'Have her notice the mud on his boots');
-    const hasDotBefore = await page.locator('[data-sna-steer-action="toggle-note"] .sna-active-dot').count();
-    assert.equal(hasDotBefore, 1, 'Director Note active indicator dot should be visible');
+    const directorInput = page.locator('[data-sna-role="director-note-input"]');
+    await directorInput.click();
+    await directorInput.pressSequentially('Have her notice the mud on his boots', { delay: 10 });
+    const directorCheck = await page.evaluate(() => {
+      const inp = document.querySelector('[data-sna-role="director-note-input"]');
+      return {
+        value: inp?.value || '',
+        focused: document.activeElement === inp,
+        hasDot: Boolean(document.querySelector('[data-sna-steer-action="toggle-note"] .sna-active-dot')),
+        hasClear: Boolean(document.querySelector('button[data-sna-steer-action="clear-note"]')),
+      };
+    });
+    assert.equal(directorCheck.value, 'Have her notice the mud on his boots', 'Director Note must capture every sequential keystroke');
+    assert.equal(directorCheck.focused, true, 'Director Note input must retain focus across keystrokes');
+    assert.equal(directorCheck.hasDot, true, 'Director Note active indicator dot should be visible');
+    assert.equal(directorCheck.hasClear, true, 'Inline clear button should appear without recreating input');
 
     const preArenaReqCount = generationRequests.length;
     await page.fill('#send_textarea', 'Tell me a vivid tavern opening.');
@@ -906,11 +1015,44 @@ async function runSmokeTest() {
     );
     assert.deepEqual(blindTitles, ['Candidate A', 'Candidate B', 'Candidate C']);
 
-    // 6b. Test in-drawer Candidate `✏️ Revise` (streaming live into card) + `↩ Original` toggle
+    // 6b. Test in-drawer Candidate `✏️ Revise` using `pressSequentially` + [H2] reasoning-only delta + Stop safety + [M5] Gboard 460px viewport!
     const preCardReviseCount = generationRequests.length;
     await page.click('.sna-arena-card.sna-arena-card-active button[data-sna-arena-action="revise-toggle"]');
     await page.waitForSelector('[data-sna-role="card-revise-panel"]');
-    await page.fill('[data-sna-card-revise-input]', 'Tighten the opening.');
+
+    // [M5] Simulate Android Gboard shrinking WebView to 390x460 while Revise input is focused!
+    const activeReviseInput = page.locator('.sna-arena-card.sna-arena-card-active [data-sna-card-revise-input]');
+    await activeReviseInput.click();
+    await page.setViewportSize({ width: 390, height: 460 });
+    const gboardBodyHeight = await page.evaluate(() =>
+      document.querySelector('.sna-arena-card.sna-arena-card-active .sna-card-body').getBoundingClientRect().height,
+    );
+    assert.ok(
+      gboardBodyHeight >= 96,
+      `Gboard 460px viewport must keep .sna-card-body >= 96px (got ${gboardBodyHeight}px)`,
+    );
+    await page.setViewportSize({ width: 390, height: 844 });
+
+    // [H2] Run a reasoning-only Revise and tap Stop mid-thinking -> MUST preserve original card content & keep Choose enabled!
+    const origTextBeforeStop = await page.evaluate(
+      () => document.querySelector('.sna-arena-card.sna-arena-card-active .sna-rp-content').textContent,
+    );
+    await activeReviseInput.pressSequentially('ONLY_REASON_THEN_WAIT', { delay: 5 });
+    await page.click('[data-sna-role="card-revise-panel"] button[data-sna-arena-action="revise-run"]');
+    await page.waitForSelector('[data-sna-role="card-revise-panel"] button[data-sna-arena-action="revise-stop"]');
+    await page.waitForTimeout(180);
+    await page.click('[data-sna-role="card-revise-panel"] button[data-sna-arena-action="revise-stop"]');
+    await page.waitForSelector('[data-sna-role="card-revise-panel"] button[data-sna-arena-action="revise-run"]');
+    const afterReasoningStop = await page.evaluate(() => ({
+      text: document.querySelector('.sna-arena-card.sna-arena-card-active .sna-rp-content').textContent,
+      chooseDisabled: document.querySelector('.sna-arena-card.sna-arena-card-active button[data-sna-arena-action="pick"]').disabled,
+    }));
+    assert.equal(afterReasoningStop.text, origTextBeforeStop, 'Stopping during reasoning-only Revise must NOT blank card prose');
+    assert.equal(afterReasoningStop.chooseDisabled, false, 'Choose button must remain enabled after stopping Revise');
+
+    // Now run normal surgical Revise using pressSequentially
+    await activeReviseInput.fill('');
+    await activeReviseInput.pressSequentially('Tighten the opening.', { delay: 8 });
     await page.click('[data-sna-role="card-revise-panel"] button[data-sna-arena-action="revise-run"]');
     await page.waitForSelector('.sna-arena-card.sna-arena-card-active .sna-revised-banner');
     const cardReviseReq = generationRequests.slice(preCardReviseCount).find((r) => r.kind === 'revise');
@@ -1155,11 +1297,19 @@ async function runSmokeTest() {
         return r.width > 0 && (r.right > window.innerWidth + 1 || r.left < -1);
       });
 
+      const deusQ = deusCard?.querySelector('.sna-rp-content q');
+      const celiaCard = cards.find((c) => c.textContent.includes('Preset: Celia V5.4'));
+      const celiaQ = celiaCard?.querySelector('.sna-rp-content q');
+      const chatQ = document.querySelector('#chat .mes_text q');
+
       return {
         drawerZIndex: Number(getComputedStyle(drawer).zIndex),
         hasMesTextClass: Boolean(rpContent?.classList.contains('mes_text')),
         hasDemDetails: Boolean(demDetails),
         demBgColor: demDetails ? getComputedStyle(demDetails).backgroundColor : '',
+        deusQColor: deusQ ? getComputedStyle(deusQ).color : '',
+        celiaQColor: celiaQ ? getComputedStyle(celiaQ).color : '',
+        chatQColor: chatQ ? getComputedStyle(chatQ).color : '',
         deusVisibleText: rpContent?.innerText || '',
         tabsOverlap,
         allTabsHiddenOverflow: tabRects.every((t) => t.overflow === 'hidden' && t.textOverflow === 'ellipsis'),
@@ -1173,6 +1323,21 @@ async function runSmokeTest() {
       v221DrawerCheck.demBgColor,
       'rgb(51, 40, 78)',
       'DEUS EX MACHINA <style> block must style .dem-card instead of rendering as escaped text',
+    );
+    assert.equal(
+      v221DrawerCheck.deusQColor,
+      'rgb(255, 0, 128)',
+      'DEUS scoped .mes_text q rule must apply inside DEUS card',
+    );
+    assert.notEqual(
+      v221DrawerCheck.celiaQColor,
+      'rgb(255, 0, 128)',
+      '[C2] DEUS .mes_text <style> must NOT bleed onto sibling Celia card!',
+    );
+    assert.notEqual(
+      v221DrawerCheck.chatQColor,
+      'rgb(255, 0, 128)',
+      '[C2] DEUS .mes_text <style> must NOT bleed into main #chat!',
     );
     assert.ok(
       !v221DrawerCheck.deusVisibleText.includes('Unfold HUD') &&
@@ -1226,7 +1391,7 @@ async function runSmokeTest() {
     await page.click('[data-sna-component="curator-modal"] button[data-sna-modal-action="self-update"]');
     await page.waitForFunction(() => {
       const t = document.querySelector('[data-sna-component="toast"]');
-      return t && t.textContent.includes('NanoArena v2.2.2 is already on the latest commit');
+      return t && t.textContent.includes('NanoArena v2.2.3 is already on the latest commit');
     });
     assert.equal(legacyCalls.updates.length, preUpdateCalls + 1, 'Expected /api/extensions/update called once');
 
@@ -1327,21 +1492,204 @@ async function runSmokeTest() {
     assert.equal(finalV22Check.samplerTemp, 1.2);
     assert.ok(finalV22Check.swipeSamplerCount >= 3);
 
-    // 12. CRITICAL: Verify ZERO unauthorized custom elements were ever inserted directly inside #chat
+    // 12. [C1] + [N2] + Persistent & Reopenable Arena Recovery E2E:
+    //     a) Sibling slow streaming preserves Card A scrollTop, open <details>, and Revise pressSequentially!
+    //     b) Closing Arena via ✕ or Android Back minimizes WITHOUT destroying results!
+    //     c) Full WebView reload restores '↩ Resume Last Arena (N ready)' from localStorage, supports 🔄 Retry & Commit, and auto-clears!
+    await page.evaluate(() => {
+      const st = window.SillyTavernNanoArena.getState();
+      st.settings.blindMode = false;
+      st.settings.arenaSlots = [
+        { id: 'rec-1', modelId: 'deepseek/deepseek-v4-flash', presetName: null, reasoningEffort: null },
+        { id: 'rec-2', modelId: 'anthropic/claude-sonnet-4', presetName: null, reasoningEffort: null },
+      ];
+      st.settings.arenaModels = ['deepseek/deepseek-v4-flash', 'anthropic/claude-sonnet-4'];
+    });
+    await page.fill('#send_textarea', 'SLOW_SIBLING_TEST run concurrent streaming');
+    await page.click('[data-sna-component="sendbar-arena-btn"]');
+    await page.waitForSelector('[data-sna-component="curator-modal"]:not(.sna-hidden)');
+    await page.click('[data-sna-component="curator-modal"] button[data-sna-modal-action="arena-launch"]');
+    await page.waitForSelector('[data-sna-component="arena-drawer"]:not(.sna-hidden)');
+
+    // Wait for fast Card A (deepseek-v4-flash) to finish while slow Card B (claude-sonnet-4) is STILL streaming!
+    await page.waitForFunction(() => {
+      const cards = [...document.querySelectorAll('.sna-arena-card')];
+      return cards[0]?.classList.contains('sna-status-done') && cards[1]?.classList.contains('sna-status-streaming');
+    });
+
+    // Open Card A's <details> reasoning, scroll .sna-card-body, open inline Revise, and type via pressSequentially while Card B streams!
+    await page.evaluate(() => {
+      const cardA = document.querySelectorAll('.sna-arena-card')[0];
+      const details = cardA.querySelector('details.sna-reasoning-box');
+      if (details) details.open = true;
+      const body = cardA.querySelector('.sna-card-body');
+      body.style.maxHeight = '100px';
+      body.scrollTop = 42;
+    });
+    await page.click('.sna-arena-card >> nth=0 >> button[data-sna-arena-action="revise-toggle"]');
+    const siblingReviseInp = page.locator('.sna-arena-card >> nth=0 >> [data-sna-card-revise-input]');
+    await siblingReviseInp.click();
+    await siblingReviseInp.pressSequentially('Still typing while sibling streams!', { delay: 18 });
+
+    // Wait for slow Card B to finish streaming too
+    await page.waitForFunction(() => document.querySelectorAll('.sna-arena-card.sna-status-done').length === 2);
+
+    const c1Stability = await page.evaluate(() => {
+      const cardA = document.querySelectorAll('.sna-arena-card')[0];
+      const inp = cardA.querySelector('[data-sna-card-revise-input]');
+      return {
+        scrollTop: cardA.querySelector('.sna-card-body').scrollTop,
+        detailsOpen: Boolean(cardA.querySelector('details.sna-reasoning-box')?.open),
+        inputValue: inp?.value || '',
+        inputFocused: document.activeElement === inp,
+      };
+    });
+    assert.ok(c1Stability.scrollTop >= 35, `[C1] Sibling SSE streaming reset Card A scrollTop to ${c1Stability.scrollTop}`);
+    assert.equal(c1Stability.detailsOpen, true, '[C1] Sibling SSE streaming collapsed open <details> on Card A');
+    assert.equal(c1Stability.inputValue, 'Still typing while sibling streams!', '[C1] Sibling SSE streaming dropped Revise keystrokes');
+    assert.equal(c1Stability.inputFocused, true, '[C1] Sibling SSE streaming dropped Revise input focus');
+
+    // [N2] + Minimize: Android Back (`history.back()` / `popstate`) minimizes Arena WITHOUT destroying the run!
+    await page.evaluate(() => window.history.back());
+    await page.waitForSelector('[data-sna-component="arena-drawer"]', { state: 'hidden' });
+
+    // Open Curator -> verify prominent `↩ Resume Last Arena (2 ready)` button is visible!
+    await page.click('[data-sna-component="sendbar-arena-btn"]');
+    await page.waitForSelector('[data-sna-component="curator-modal"]:not(.sna-hidden)');
+    const resumeBtnText1 = await page.textContent('[data-sna-role="resume-arena-btn"]');
+    assert.ok(
+      resumeBtnText1 && resumeBtnText1.includes('Resume Last Arena (2 ready)'),
+      `Expected '↩ Resume Last Arena (2 ready)' button after minimize, got: ${resumeBtnText1}`,
+    );
+
+    // Click Resume -> reopens in-memory Arena Drawer with both cards intact!
+    await page.click('[data-sna-role="resume-arena-btn"]');
+    await page.waitForSelector('[data-sna-component="arena-drawer"]:not(.sna-hidden)');
+    assert.equal(await page.locator('.sna-arena-card.sna-status-done').count(), 2);
+
+    // Now simulate a FULL TauriTavern black-screen WebView reload!
+    await page.reload({ waitUntil: 'networkidle' });
+    await page.waitForFunction(() => window.SillyTavernNanoArena?.getState()?.catalogModels?.length === 8);
+
+    // Open Curator -> verify `↩ Resume Last Arena (2 ready)` was recovered from localStorage!
+    await page.click('[data-sna-component="sendbar-arena-btn"]');
+    await page.waitForSelector('[data-sna-component="curator-modal"]:not(.sna-hidden)');
+    const resumeBtnTextReload = await page.textContent('[data-sna-role="resume-arena-btn"]');
+    assert.ok(
+      resumeBtnTextReload && resumeBtnTextReload.includes('Resume Last Arena (2 ready)'),
+      `Expected localStorage recovery button after full page reload, got: ${resumeBtnTextReload}`,
+    );
+
+    // Resume from localStorage snapshot, commit winner, and verify snapshot auto-clears!
+    await page.click('[data-sna-role="resume-arena-btn"]');
+    await page.waitForSelector('[data-sna-component="arena-drawer"]:not(.sna-hidden)');
+    assert.equal(await page.locator('.sna-arena-card.sna-status-done').count(), 2);
+
+    // Verify single-card Retry works even on a localStorage-restored card!
+    const preRetryCount = generationRequests.length;
+    await page.click('.sna-arena-card >> nth=0 >> button[data-sna-arena-action="retry-card"]');
+    await page.waitForFunction(() => document.querySelectorAll('.sna-arena-card.sna-status-done').length === 2);
+    assert.ok(generationRequests.length > preRetryCount, 'Single-card Retry must work on localStorage-restored run');
+
+    // Commit recovered winner -> snapshot must auto-clear!
+    await page.click('.sna-arena-card >> nth=0 >> button[data-sna-arena-action="pick"]');
+    await page.waitForSelector('[data-sna-component="arena-drawer"]', { state: 'hidden' });
+
+    await page.click('[data-sna-component="sendbar-arena-btn"]');
+    await page.waitForSelector('[data-sna-component="curator-modal"]:not(.sna-hidden)');
+    const resumeAfterCommit = await page.locator('[data-sna-role="resume-arena-btn"]').count();
+    assert.equal(resumeAfterCommit, 0, 'Saved Arena snapshot must auto-clear after committing winner');
+    await page.keyboard.press('Escape');
+    await page.waitForSelector('[data-sna-component="curator-modal"]', { state: 'hidden' });
+
+    // 12b. [H8] Armed Arena Mode on mobile touch viewport must NOT hijack bare Enter in #send_textarea,
+    //      and [H1] CHAT_CHANGED clears Director Note & isolates per-chat Arena snapshots + explicit Discard works!
+    const preEnterCount = generationRequests.length;
+    await page.evaluate(() => {
+      const st = window.SillyTavernNanoArena.getState();
+      st.settings.arenaSlots = [
+        { id: 'h8-1', modelId: 'deepseek/deepseek-v4-flash', presetName: null, reasoningEffort: null },
+        { id: 'h8-2', modelId: 'z-ai/glm-5.3-flash-uncensored', presetName: null, reasoningEffort: null },
+      ];
+      st.settings.arenaModels = ['deepseek/deepseek-v4-flash', 'z-ai/glm-5.3-flash-uncensored'];
+      st.settings.armedArenaMode = true;
+      window.SillyTavernNanoArena.setDirectorNote('Stale note from chat 1');
+    });
+    await page.fill('#send_textarea', 'Line one');
+    await page.focus('#send_textarea');
+    await page.keyboard.press('Enter');
+    await page.waitForTimeout(80);
+    assert.equal(
+      generationRequests.length,
+      preEnterCount,
+      '[H8] Mobile coarse-pointer Enter in #send_textarea must NOT hijack into Arena launch',
+    );
+    await page.evaluate(() => {
+      window.SillyTavernNanoArena.getState().settings.armedArenaMode = false;
+    });
+
+    // Launch a fresh run on mock-chat-1, switch chat -> verify Director Note cleared & mock-chat-2 sees NO mock-chat-1 snapshot,
+    // then switch back to mock-chat-1 -> verify snapshot IS preserved and explicit 🗑 Discard clears it!
+    await page.click('[data-sna-component="sendbar-arena-btn"]');
+    await page.waitForSelector('[data-sna-component="curator-modal"]:not(.sna-hidden)');
+    await page.click('[data-sna-component="curator-modal"] button[data-sna-modal-action="arena-launch"]');
+    await page.waitForSelector('[data-sna-component="arena-drawer"]:not(.sna-hidden)');
+    await page.waitForFunction(() => document.querySelectorAll('.sna-arena-card.sna-status-done').length === 2);
+
+    // Emit CHAT_CHANGED to mock-chat-2
+    await page.evaluate(async () => {
+      const ctx = window.SillyTavern.getContext();
+      ctx.chatId = 'mock-chat-2';
+      await ctx.eventSource.emit(ctx.eventTypes.CHAT_CHANGED, 'mock-chat-2');
+    });
+    await page.waitForSelector('[data-sna-component="arena-drawer"]', { state: 'hidden' });
+    const chat2Check = await page.evaluate(() => ({
+      note: window.SillyTavernNanoArena.getDirectorNote(),
+      resume: window.SillyTavernNanoArena.getResumableArenaSummary(),
+    }));
+    assert.equal(chat2Check.note, '', '[H1] CHAT_CHANGED must clear Director Note');
+    assert.equal(chat2Check.resume.hasResumable, false, '[H1] mock-chat-2 must not see mock-chat-1 snapshot');
+
+    // Switch back to mock-chat-1 -> snapshot is still saved -> click Resume -> click explicit 🗑 Discard -> verify cleared!
+    await page.evaluate(async () => {
+      const ctx = window.SillyTavern.getContext();
+      ctx.chatId = 'mock-chat-1';
+      await ctx.eventSource.emit(ctx.eventTypes.CHAT_CHANGED, 'mock-chat-1');
+    });
+    await page.click('[data-sna-component="sendbar-arena-btn"]');
+    await page.waitForSelector('[data-sna-role="resume-arena-btn"]');
+    await page.click('[data-sna-role="resume-arena-btn"]');
+    await page.waitForSelector('[data-sna-component="arena-drawer"]:not(.sna-hidden)');
+    await page.click('button[data-sna-arena-action="discard"]');
+    await page.waitForSelector('[data-sna-component="arena-drawer"]', { state: 'hidden' });
+    const afterDiscard = await page.evaluate(() => window.SillyTavernNanoArena.getResumableArenaSummary());
+    assert.equal(afterDiscard.hasResumable, false, 'Explicit Discard must clear saved Arena snapshot');
+
+    // 13. CRITICAL: Verify ZERO unauthorized custom elements were ever inserted inside #chat OR #sheld!
+    const finalDomSafety = await page.evaluate(() => ({
+      unauthorizedChatMutations: window.__unauthorizedChatMutations,
+      unauthorizedSheldMutations: window.__unauthorizedSheldMutations,
+    }));
     assert.deepEqual(
-      finalV22Check.unauthorizedChatMutations,
+      finalDomSafety.unauthorizedChatMutations,
       [],
-      `Detected forbidden DOM mutation inside #chat: ${JSON.stringify(finalV22Check.unauthorizedChatMutations)}`,
+      `Detected forbidden DOM mutation inside #chat: ${JSON.stringify(finalDomSafety.unauthorizedChatMutations)}`,
+    );
+    assert.deepEqual(
+      finalDomSafety.unauthorizedSheldMutations,
+      [],
+      `Detected forbidden DOM mutation inside #sheld: ${JSON.stringify(finalDomSafety.unauthorizedSheldMutations)}`,
     );
 
     assert.deepEqual(pageErrors, [], `Unexpected page errors: ${pageErrors.join('; ')}`);
     assert.deepEqual(consoleErrors, [], `Unexpected console errors: ${consoleErrors.join('; ')}`);
 
     console.log(
-      `[Playwright E2E v2.2 PASS] Mobile 390x844 smoke test green! ` +
-        `v1+v2+v2.1 flows preserved, .git-less Preset-Auto-Guard auto-healed from GitHub, ` +
-        `1-Tap Sampler Arena sent 3 coupled vibes (${samplerTemps.join(', ')}), Blind Mode masked/revealed recipes, ` +
-        `Apply Samplers updated oai_settings, ⬆ Self-Update verified, 0 unauthorized #chat mutations.`,
+      `[Playwright E2E v2.2.3 PASS] Mobile 390x844 smoke test green! ` +
+        `v1-v2.2.3 flows verified, pressSequentially C4/C1 focus preserved, C2 per-card CSS isolated, ` +
+        `H2 reasoning-stop safe, Gboard 460px card height preserved, N1/N2 touch/Escape/Back verified, ` +
+        `persistent localStorage Arena Recovery + full reload + Retry + auto-clear verified, ` +
+        `0 unauthorized #chat/#sheld mutations.`,
     );
   } finally {
     await browser.close();

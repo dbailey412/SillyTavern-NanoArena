@@ -33,9 +33,11 @@ function escapeHtml(str) {
 
 export function createSettingsUiController({
   getState,
+  getResumableArena = null,
   onSettingsChanged,
   onOpenCurator,
   onLaunchArena,
+  onResumeArena = null,
   onRefreshCatalog,
   onOpenRevise,
   onOpenStitch,
@@ -71,9 +73,7 @@ export function createSettingsUiController({
 
     container.appendChild(settingsPanelEl);
 
-    settingsPanelEl.querySelector('.sna-drawer-header')?.addEventListener('click', () => {
-      settingsPanelEl.classList.toggle('sna-drawer-collapsed');
-    });
+    // Rely on SillyTavern's native delegated `.inline-drawer-toggle` handler (no conflicting toggle!)
 
     settingsPanelEl.addEventListener('click', (event) => {
       const btn = event.target.closest('button[data-sna-settings-action]');
@@ -83,6 +83,7 @@ export function createSettingsUiController({
       if (action === 'open-curator') onOpenCurator?.();
       else if (action === 'open-leaderboard') onOpenCurator?.('leaderboard');
       else if (action === 'launch-arena') onLaunchArena?.();
+      else if (action === 'resume-arena') onResumeArena?.();
       else if (action === 'refresh-catalog') onRefreshCatalog?.();
       else if (action === 'open-revise') onOpenRevise?.();
       else if (action === 'open-stitch') onOpenStitch?.();
@@ -182,8 +183,9 @@ export function createSettingsUiController({
     const slots = getArenaSlots(settings, activePreset);
     const lineupCount = slots.length;
     const analysis = analyzeLineupPresets(slots, activePreset);
-    const subModels = (catalogModels || []).filter((m) => m.tier === 'sub').slice(0, 80);
+    const subModels = (catalogModels || []).filter((m) => m.tier === 'sub' && !m.isNonRpUtility);
     const helperId = settings.reviseHelperModelId || DEFAULT_REVISE_HELPER_MODEL_ID;
+    const resumable = typeof getResumableArena === 'function' ? getResumableArena() : null;
     const curSpice = normalizeSamplerSpiceMode(settings.samplerSpiceMode);
     const activeLabel = activePreset
       ? `★ Use Active Preset (${activePreset})`
@@ -266,6 +268,11 @@ export function createSettingsUiController({
 
       <div class="sna-settings-actions">
         <button type="button" class="sna-btn sna-btn-primary" data-sna-settings-action="open-curator">⚙ Open Curator &amp; Lineup</button>
+        ${
+          resumable?.hasResumable
+            ? `<button type="button" class="sna-btn sna-btn-accent" data-sna-settings-action="resume-arena">↩ Resume Last Arena (${resumable.readyCount} ready)</button>`
+            : ''
+        }
         <button type="button" class="sna-btn" data-sna-settings-action="launch-arena" ${lineupCount < MIN_ARENA_MODELS ? 'disabled' : ''}>⚔️ Run Parallel Arena</button>
         <button type="button" class="sna-btn sna-btn-ghost" data-sna-settings-action="open-revise">✏️ Revise Last</button>
         <button type="button" class="sna-btn sna-btn-ghost" data-sna-settings-action="open-stitch">🧬 Stitch Swipes</button>
@@ -390,11 +397,25 @@ export function createSettingsUiController({
       const el = doc.createElement('div');
       el.className = 'list-group-item flex-container flexGap5 interactable sna-menu-item';
       el.setAttribute('data-sna-component', item.comp);
+      el.setAttribute('role', 'menuitem');
       el.setAttribute('tabindex', '0');
       el.innerHTML = `<span>${item.label}</span>`;
-      el.addEventListener('click', (event) => {
+      const activate = (event) => {
         event.preventDefault();
+        if (typeof globalThis.jQuery === 'function') {
+          try {
+            globalThis.jQuery(menu).hide();
+          } catch {
+            // Ignore
+          }
+        }
         item.handler();
+      };
+      el.addEventListener('click', activate);
+      el.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter' || event.key === ' ') {
+          activate(event);
+        }
       });
       menu.appendChild(el);
     }
@@ -433,9 +454,13 @@ export function createSettingsUiController({
     }
 
     const lineupCount = settings.arenaModels?.length || 0;
+    const resumable = typeof getResumableArena === 'function' ? getResumableArena() : null;
+    const hasResume = Boolean(resumable?.hasResumable);
     sendBarBtnEl.classList.toggle('sna-sendbar-armed', Boolean(settings.armedArenaMode));
-    sendBarBtnEl.title =
-      lineupCount >= MIN_ARENA_MODELS
+    sendBarBtnEl.classList.toggle('sna-sendbar-has-resume', hasResume);
+    sendBarBtnEl.title = hasResume
+      ? `Open NanoGPT Curator (${resumable.readyCount} Arena results ready to resume)`
+      : lineupCount >= MIN_ARENA_MODELS
         ? `Open NanoGPT Curator & Arena Lineup (${lineupCount} armed)${settings.armedArenaMode ? ' [Send Armed]' : ''}`
         : 'Open NanoGPT Curator & Parallel Arena';
     sendBarBtnEl.textContent = lineupCount >= MIN_ARENA_MODELS ? `⚔️${lineupCount}` : '⚔️';
@@ -470,8 +495,17 @@ export function createSettingsUiController({
       'keydown',
       (event) => {
         if (event.key !== 'Enter' || event.shiftKey || event.ctrlKey || event.metaKey) return;
+        if (event.isComposing || event.keyCode === 229) return;
         if (event.target?.id !== 'send_textarea') return;
-        const { settings } = getState();
+        const { settings, context } = getState();
+        if (context?.powerUserSettings?.send_on_enter === false) return;
+        // On mobile touch keyboards (coarse pointer), Enter inserts a newline; only #send_but sends!
+        if (
+          typeof globalThis.matchMedia === 'function' &&
+          globalThis.matchMedia('(pointer: coarse)').matches
+        ) {
+          return;
+        }
         if (!settings.armedArenaMode || (settings.arenaModels?.length || 0) < MIN_ARENA_MODELS) {
           return;
         }

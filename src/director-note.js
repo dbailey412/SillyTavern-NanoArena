@@ -40,14 +40,18 @@ export function createDirectorNoteStore({ onChange = null } = {}) {
     hasNote() {
       return currentNote.trim().length > 0;
     },
-    set(value) {
+    set(value, { silent = false } = {}) {
       currentNote = String(value ?? '');
-      onChange?.(currentNote);
+      if (!silent) {
+        onChange?.(currentNote);
+      }
     },
-    clear() {
+    clear({ silent = false } = {}) {
       if (!currentNote) return;
       currentNote = '';
-      onChange?.(currentNote);
+      if (!silent) {
+        onChange?.(currentNote);
+      }
     },
     consume() {
       const trimmed = currentNote.trim();

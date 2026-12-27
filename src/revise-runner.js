@@ -6,9 +6,40 @@ import {
 import { DEFAULT_REVISE_HELPER_MODEL_ID } from './constants.js';
 import { getOaiSettings } from './curator-sync.js';
 import { applyModelReasoningGuard } from './reasoning.js';
-import { readChatCompletionResponse } from './sse-parser.js';
+import { sanitizeOutboundSamplersForModel } from './sampler-spice.js';
+import { fetchWithWatchdog, readChatCompletionResponse } from './sse-parser.js';
 import { findLatestAssistantMessage } from './stitch-engine.js';
 import { sharedWakeLock } from './wake-lock.js';
+
+function applyCleanEditorPayloadDefaults(generateData, { modelId, modelMeta, baseOai }) {
+  const next = { ...generateData };
+  next.temperature = 0.7;
+  const baseMax =
+    typeof next.max_tokens === 'number' && Number.isFinite(next.max_tokens) && next.max_tokens > 0
+      ? next.max_tokens
+      : 0;
+  next.max_tokens = Math.max(baseMax, 2048);
+  next.stop = [];
+  delete next.stopping_strings;
+  delete next.min_p;
+  delete next.top_k;
+  delete next.top_a;
+  delete next.repetition_penalty;
+  delete next.frequency_penalty;
+  delete next.presence_penalty;
+
+  const guarded = applyModelReasoningGuard(next, {
+    modelId,
+    modelMeta,
+    baseSettings: baseOai,
+  });
+  return sanitizeOutboundSamplersForModel(guarded.generateData, {
+    modelId,
+    modelMeta,
+    baseSettings: baseOai,
+    reasoningInfo: guarded.info,
+  });
+}
 
 /**
  * Build surgical revision system + user messages.
@@ -203,12 +234,12 @@ export async function runSurgicalRevise({
     openaiMod,
   });
 
-  const guarded = applyModelReasoningGuard(built.generateData, {
+  const modelMeta = catalogMap?.get?.(target.modelId) || null;
+  const generateData = applyCleanEditorPayloadDefaults(built.generateData, {
     modelId: target.modelId,
-    modelMeta: catalogMap?.get?.(target.modelId) || null,
-    baseSettings: baseOai,
+    modelMeta,
+    baseOai,
   });
-  const generateData = guarded.generateData;
 
   if (target.forcePaygOff && target.source === 'nanogpt') {
     generateData.nanogpt_payg_override = false;
@@ -222,12 +253,17 @@ export async function runSurgicalRevise({
   const wakeToken = `revise-${Date.now().toString(36)}`;
   void sharedWakeLock.acquire(wakeToken);
   try {
-    const response = await fetchImpl('/api/backends/chat-completions/generate', {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(generateData),
-      signal,
-    });
+    const response = await fetchWithWatchdog(
+      fetchImpl,
+      '/api/backends/chat-completions/generate',
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(generateData),
+        signal,
+      },
+      { signal },
+    );
 
     const result = await readChatCompletionResponse(response, { onDelta, signal });
     return {
@@ -287,12 +323,12 @@ export async function runExpandOutline({
     openaiMod,
   });
 
-  const guarded = applyModelReasoningGuard(built.generateData, {
+  const modelMeta = catalogMap?.get?.(target.modelId) || null;
+  const generateData = applyCleanEditorPayloadDefaults(built.generateData, {
     modelId: target.modelId,
-    modelMeta: catalogMap?.get?.(target.modelId) || null,
-    baseSettings: baseOai,
+    modelMeta,
+    baseOai,
   });
-  const generateData = guarded.generateData;
 
   if (target.forcePaygOff && target.source === 'nanogpt') {
     generateData.nanogpt_payg_override = false;
@@ -306,12 +342,17 @@ export async function runExpandOutline({
   const wakeToken = `expand-${Date.now().toString(36)}`;
   void sharedWakeLock.acquire(wakeToken);
   try {
-    const response = await fetchImpl('/api/backends/chat-completions/generate', {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(generateData),
-      signal,
-    });
+    const response = await fetchWithWatchdog(
+      fetchImpl,
+      '/api/backends/chat-completions/generate',
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(generateData),
+        signal,
+      },
+      { signal },
+    );
 
     const result = await readChatCompletionResponse(response, { onDelta, signal });
     return {
@@ -321,6 +362,7 @@ export async function runExpandOutline({
       tier: target.tier,
       mode: target.mode,
       source: target.source,
+      generateData,
     };
   } finally {
     void sharedWakeLock.release(wakeToken);
@@ -340,6 +382,8 @@ export async function commitRevisedSwipe({
   tier = 'sub',
   source = 'nanogpt',
   context,
+  expectedChatId = null,
+  expectedMessageRef = null,
   regexTransform = applyAiOutputRegex,
 }) {
   const cleanText = String(revisedText || '').trim();
@@ -347,8 +391,32 @@ export async function commitRevisedSwipe({
     throw new Error('Revised response is empty.');
   }
 
+  if (
+    expectedChatId !== null &&
+    expectedChatId !== undefined &&
+    context?.chatId !== null &&
+    context?.chatId !== undefined &&
+    String(expectedChatId) !== String(context.chatId)
+  ) {
+    throw new Error('Active chat changed since Revise opened. Switch back before saving.');
+  }
+
   let targetIdx = messageIndex;
-  if (typeof targetIdx !== 'number' || targetIdx < 0) {
+  if (expectedMessageRef && Array.isArray(context?.chat)) {
+    if (
+      typeof targetIdx === 'number' &&
+      targetIdx >= 0 &&
+      context.chat[targetIdx] === expectedMessageRef
+    ) {
+      // Exact match
+    } else {
+      const refIdx = context.chat.indexOf(expectedMessageRef);
+      if (refIdx < 0) {
+        throw new Error('Target assistant message no longer exists in the active chat.');
+      }
+      targetIdx = refIdx;
+    }
+  } else if (typeof targetIdx !== 'number' || targetIdx < 0) {
     const found = findLatestAssistantMessage(context?.chat, { minSwipes: 1 });
     if (!found) {
       throw new Error('No assistant reply found to revise.');
@@ -357,8 +425,8 @@ export async function commitRevisedSwipe({
   }
 
   const msg = context?.chat?.[targetIdx];
-  if (!msg) {
-    throw new Error('Target assistant message not found.');
+  if (!msg || msg.is_user || msg.is_system) {
+    throw new Error('Target assistant message not found or is not an AI reply.');
   }
 
   const processed = await regexTransform(cleanText);

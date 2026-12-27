@@ -114,6 +114,7 @@ export function applyAutoPaygGuard({
 
   const prev = Boolean(oai.nanogpt_payg_override);
   oai.nanogpt_payg_override = desired;
+  const changed = prev !== desired;
 
   const checkbox = doc?.getElementById?.('nanogpt_payg_override');
   if (checkbox) {
@@ -125,9 +126,18 @@ export function applyAutoPaygGuard({
         // Ignore jQuery errors in minimal DOMs
       }
     }
+    if (changed && typeof checkbox.dispatchEvent === 'function') {
+      if (checkbox.dataset) checkbox.dataset.snaSyncingPayg = '1';
+      try {
+        checkbox.dispatchEvent(new Event('change', { bubbles: true }));
+      } catch {
+        // Ignore in minimal mock DOMs
+      } finally {
+        if (checkbox.dataset) delete checkbox.dataset.snaSyncingPayg;
+      }
+    }
   }
 
-  const changed = prev !== desired;
   if (changed) {
     saveExtensionSettings(context);
   }

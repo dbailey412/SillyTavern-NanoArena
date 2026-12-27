@@ -541,6 +541,23 @@ export async function fetchNanoGptCatalog({
       throw new Error(`NanoGPT catalog fetch failed (sub=${subRes.status}, detailed=${detRes.status})`);
     }
 
+    const partialOutage = !subRes.ok || !detRes.ok;
+    const partialErr = partialOutage
+      ? `Partial NanoGPT catalog outage (sub=${subRes.status}, detailed=${detRes.status})`
+      : null;
+
+    // Never poison localStorage cache on a partial dual-catalog outage
+    if (partialOutage && cached?.models?.length > 0) {
+      return {
+        models: cached.models,
+        fetchedAt: cached.fetchedAt,
+        fromCache: true,
+        stale: true,
+        partial: false,
+        error: partialErr,
+      };
+    }
+
     const subJson = subRes.ok ? await subRes.json() : { data: [] };
     const detJson = detRes.ok ? await detRes.json() : { data: [] };
 
@@ -549,13 +566,16 @@ export async function fetchNanoGptCatalog({
       throw new Error('NanoGPT returned an empty model catalog');
     }
 
-    writeCatalogCache(models, storage, now);
+    if (!partialOutage) {
+      writeCatalogCache(models, storage, now);
+    }
     return {
       models,
       fetchedAt: now,
       fromCache: false,
       stale: false,
-      error: null,
+      partial: partialOutage,
+      error: partialErr,
     };
   } catch (err) {
     if (cached?.models?.length > 0) {

@@ -1,5 +1,14 @@
 import { createArenaDrawerController } from './src/arena-drawer.js';
-import { commitArenaWinner, launchParallelArenaRun } from './src/arena-runner.js';
+import {
+  createArenaRecoveryStore,
+  rehydrateArenaRunSnapshot,
+  resolveRecoveryChatKey,
+} from './src/arena-recovery.js';
+import {
+  commitArenaWinner,
+  launchParallelArenaRun,
+  retryArenaCandidate,
+} from './src/arena-runner.js';
 import { fetchNanoGptCatalog } from './src/catalog.js';
 import { createCuratorModalController } from './src/curator-modal.js';
 import {
@@ -20,15 +29,18 @@ import { getArenaSlots, getExtensionSettings, saveExtensionSettings } from './sr
 import { createSteeringBarController } from './src/steering-bar.js';
 import { commitArenaStitchedResult } from './src/stitch-engine.js';
 import { createStitchSheetController } from './src/stitch-ui.js';
+import { sharedWakeLock } from './src/wake-lock.js';
 
 const state = {
   initialized: false,
+  eventsBound: false,
   context: null,
   openaiMod: null,
   settings: null,
   catalogModels: [],
   catalogMap: new Map(),
   isLoading: false,
+  isLaunchingArena: false,
   lastError: null,
   fetchedAt: 0,
   isSyncingSelect: false,
@@ -37,6 +49,9 @@ const state = {
   lastSelfUpdateResult: null,
   lastPresetAutoGuardHealResult: null,
 };
+
+let catalogRefreshPromise = null;
+const arenaRecovery = createArenaRecoveryStore();
 
 let toolbarCtrl = null;
 let modalCtrl = null;
@@ -51,6 +66,101 @@ function getState() {
   return state;
 }
 
+function getCurrentChatId() {
+  return state.context?.chatId ?? null;
+}
+
+function getResumableArenaSummary() {
+  return arenaRecovery.getSummary(getCurrentChatId(), state.activeArenaRun);
+}
+
+function persistRunSnapshot(runState, { immediate = false } = {}) {
+  if (!runState) return;
+  arenaRecovery.save(runState, { immediate });
+}
+
+function clearSavedArenaForChat(chatId = getCurrentChatId()) {
+  arenaRecovery.clear(chatId);
+}
+
+function discardArenaRun({ chatId = getCurrentChatId(), quiet = false } = {}) {
+  const targetKey = resolveRecoveryChatKey(chatId);
+  if (state.activeArenaRun) {
+    const activeKey = resolveRecoveryChatKey(state.activeArenaRun.chatId);
+    if (activeKey === targetKey) {
+      const oldRun = state.activeArenaRun;
+      state.activeArenaRun = null;
+      try {
+        oldRun.abortAll?.();
+      } catch {
+        // Ignore
+      }
+      if (oldRun.id) {
+        void sharedWakeLock.release(oldRun.id);
+      }
+      drawerCtrl?.discardRun?.();
+    }
+  }
+  clearSavedArenaForChat(chatId);
+  settingsUiCtrl?.render();
+  if (modalCtrl?.isOpen()) modalCtrl.render();
+  if (!quiet) {
+    drawerCtrl?.showToast('Discarded uncommitted Arena results.');
+  }
+}
+
+function resumeLastArena() {
+  const chatId = getCurrentChatId();
+  const chatKey = resolveRecoveryChatKey(chatId);
+
+  // 1. Live in-memory run for this chat (including background in-flight streams!)
+  if (
+    state.activeArenaRun &&
+    resolveRecoveryChatKey(state.activeArenaRun.chatId) === chatKey
+  ) {
+    modalCtrl?.close();
+    drawerCtrl?.resumeRun(state.activeArenaRun);
+    return state.activeArenaRun;
+  }
+
+  // 2. Restore persisted snapshot from localStorage (survives full TauriTavern WebView reload!)
+  const snap = arenaRecovery.load(chatId);
+  if (!snap) {
+    drawerCtrl?.showToast('No saved Arena results available for this chat.');
+    return null;
+  }
+
+  const restored = rehydrateArenaRunSnapshot(snap, {
+    openaiMod: state.openaiMod,
+    retryCandidateImpl(runState, candId) {
+      return retryArenaCandidate({
+        runState,
+        candId,
+        catalogMap: state.catalogMap,
+        settings: state.settings,
+        context: state.context,
+        openaiMod: state.openaiMod,
+        doc: globalThis.document,
+        onUpdate(updated, opts) {
+          persistRunSnapshot(updated, { immediate: Boolean(opts?.immediate) });
+          drawerCtrl?.updateRun(updated, opts);
+        },
+      });
+    },
+  });
+
+  if (!restored) return null;
+
+  state.activeArenaRun = restored;
+  persistRunSnapshot(restored, { immediate: true });
+  modalCtrl?.close();
+  drawerCtrl?.openRun(restored, {
+    initialCardIndex: Number.isInteger(restored.activeCardIndex) ? restored.activeCardIndex : 0,
+  });
+  settingsUiCtrl?.render();
+  return restored;
+}
+
 function rebuildCatalogMap(models) {
   const map = new Map();
   for (const m of models) {
@@ -61,6 +171,8 @@ function rebuildCatalogMap(models) {
 
 function syncSelectAndGuard({ rebuildSelect = true, runGuard = true } = {}) {
   const doc = globalThis.document;
+  bindDomHostListeners();
+
   const oai = getOaiSettings(state.context, state.openaiMod);
   const selectEl = doc?.getElementById?.('model_nanogpt_select');
   const activeModelId = oai?.nanogpt_model || selectEl?.value || '';
@@ -104,23 +216,28 @@ function syncSelectAndGuard({ rebuildSelect = true, runGuard = true } = {}) {
 }
 
 async function refreshCatalog(forceRefresh = false) {
-  if (state.isLoading) return;
+  if (state.isLoading && catalogRefreshPromise) return catalogRefreshPromise;
   state.isLoading = true;
   state.lastError = null;
   toolbarCtrl?.render();
 
-  try {
-    const result = await fetchNanoGptCatalog({ forceRefresh });
-    state.catalogModels = result.models;
-    state.fetchedAt = result.fetchedAt;
-    state.lastError = result.error;
-    rebuildCatalogMap(result.models);
-  } catch (err) {
-    state.lastError = err?.message || String(err);
-  } finally {
-    state.isLoading = false;
-    syncSelectAndGuard({ rebuildSelect: true, runGuard: true });
-  }
+  catalogRefreshPromise = (async () => {
+    try {
+      const result = await fetchNanoGptCatalog({ forceRefresh });
+      state.catalogModels = result.models;
+      state.fetchedAt = result.fetchedAt;
+      state.lastError = result.error;
+      rebuildCatalogMap(result.models);
+    } catch (err) {
+      state.lastError = err?.message || String(err);
+    } finally {
+      state.isLoading = false;
+      catalogRefreshPromise = null;
+      syncSelectAndGuard({ rebuildSelect: true, runGuard: true });
+    }
+  })();
+
+  return catalogRefreshPromise;
 }
 
 function handleModelSelectionChange(newModelId) {
@@ -166,6 +283,8 @@ function handleSelectModelFromUi(modelId) {
 }
 
 async function handleLaunchArena(customLineup = null, options = {}) {
+  if (state.isLaunchingArena) return null;
+
   const activePreset = getActivePresetName(state.context, state.openaiMod, globalThis.document);
   const lineup =
     Array.isArray(customLineup) && customLineup.length >= 2
@@ -178,7 +297,31 @@ async function handleLaunchArena(customLineup = null, options = {}) {
     return null;
   }
 
+  state.isLaunchingArena = true;
   try {
+    // On cold boot, briefly await in-flight catalog fetch so Sub vs PAYG tiers are known!
+    if (state.isLoading && catalogRefreshPromise && state.catalogMap.size === 0) {
+      await Promise.race([
+        catalogRefreshPromise,
+        new Promise((resolve) => setTimeout(resolve, 3000)),
+      ]);
+    }
+
+    // Abort & clear any prior uncommitted Arena run for this chat when launching a fresh run
+    const chatId = getCurrentChatId();
+    if (state.activeArenaRun) {
+      try {
+        state.activeArenaRun.abortAll?.();
+      } catch {
+        // Ignore
+      }
+      if (state.activeArenaRun.id) {
+        void sharedWakeLock.release(state.activeArenaRun.id);
+      }
+      state.activeArenaRun = null;
+    }
+    clearSavedArenaForChat(chatId);
+
     const { runState, completionPromise } = await launchParallelArenaRun({
       slots: lineup,
       catalogMap: state.catalogMap,
@@ -188,17 +331,31 @@ async function handleLaunchArena(customLineup = null, options = {}) {
       doc: globalThis.document,
       consumeDirectorNote: () => directorNoteStore?.consume() || '',
       skipUserSubmit: Boolean(options?.skipUserSubmit),
-      onUpdate(updated) {
-        drawerCtrl?.updateRun(updated);
+      onUpdate(updated, updateOpts) {
+        persistRunSnapshot(updated, { immediate: Boolean(updateOpts?.immediate) });
+        drawerCtrl?.updateRun(updated, updateOpts);
+        if (updateOpts?.immediate && modalCtrl?.isOpen()) {
+          modalCtrl.render();
+        }
+        if (updateOpts?.immediate) {
+          settingsUiCtrl?.render();
+        }
       },
     });
     state.activeArenaRun = runState;
+    persistRunSnapshot(runState, { immediate: true });
+    if (runState.submittedUserMessage) {
+      steeringBarCtrl?.clearRestoreOutline?.();
+    }
     drawerCtrl?.openRun(runState);
     steeringBarCtrl?.closeSubrows();
+    settingsUiCtrl?.render();
     return { runState, completionPromise };
   } catch (err) {
     drawerCtrl?.showToast(`Arena error: ${err?.message || err}`);
     return null;
+  } finally {
+    state.isLaunchingArena = false;
   }
 }
 
@@ -253,7 +410,44 @@ async function handleHealPresetAutoGuard(force = false) {
   }
 }
 
-function bindHostListeners() {
+function handleChatChanged() {
+  // 1. Preserve any in-progress Arena run under its OWN old chatId, aborting active streams so
+  //    nothing leaks into the newly opened chat (and switching back later lets you resume it!)
+  if (state.activeArenaRun) {
+    const oldRun = state.activeArenaRun;
+    persistRunSnapshot(oldRun, { immediate: true });
+    try {
+      oldRun.abortAll?.();
+    } catch {
+      // Ignore
+    }
+    if (oldRun.id) {
+      void sharedWakeLock.release(oldRun.id);
+    }
+    state.activeArenaRun = null;
+    drawerCtrl?.discardRun?.();
+  }
+
+  // 2. Abort active Expand stream, close Revise/Stitch sheets, and clear ephemeral steering state
+  steeringBarCtrl?.abortExpand?.();
+  steeringBarCtrl?.clearRestoreOutline?.();
+  steeringBarCtrl?.closeSubrows?.();
+  directorNoteStore?.clear?.({ silent: true });
+  reviseSheetCtrl?.close?.();
+  stitchSheetCtrl?.close?.();
+
+  steeringBarCtrl?.render();
+  settingsUiCtrl?.render();
+  if (modalCtrl?.isOpen()) {
+    modalCtrl.render();
+  }
+}
+
+/**
+ * Idempotent DOM listener binding (safe to call repeatedly on `APP_READY` & `syncSelectAndGuard`
+ * so late-mounted SillyTavern/TauriTavern controls are always bound).
+ */
+function bindDomHostListeners() {
   const doc = globalThis.document;
   const selectEl = doc?.getElementById?.('model_nanogpt_select');
 
@@ -277,6 +471,7 @@ function bindHostListeners() {
   if (paygCheckbox && !paygCheckbox.dataset.snaBound) {
     paygCheckbox.dataset.snaBound = '1';
     paygCheckbox.addEventListener('change', () => {
+      if (paygCheckbox.dataset.snaSyncingPayg === '1') return;
       const oai = getOaiSettings(state.context, state.openaiMod);
       if (oai) {
         oai.nanogpt_payg_override = Boolean(paygCheckbox.checked);
@@ -293,43 +488,63 @@ function bindHostListeners() {
       if (modalCtrl?.isOpen()) modalCtrl.render();
     });
   }
+}
 
-  // Listen to SillyTavern lifecycle / profile switch / chat events
+/**
+ * One-time SillyTavern `eventSource` listener registration (strictly guarded by `state.eventsBound`
+ * so `SETTINGS_UPDATED` / `CHAT_CHANGED` never multiply recursively).
+ */
+function bindEventSourceListeners() {
+  if (state.eventsBound) return;
   const eventSource = state.context?.eventSource;
   const eventTypes = state.context?.eventTypes || {};
-  if (eventSource && typeof eventSource.on === 'function') {
-    const syncEvents = [
-      eventTypes.SETTINGS_UPDATED,
-      eventTypes.CHAT_COMPLETION_SETTINGS_READY,
-      eventTypes.CONNECTION_PROFILE_LOADED,
-      'connection_profile_loaded',
-      'oai_preset_changed_after',
-    ].filter(Boolean);
+  if (!eventSource || typeof eventSource.on !== 'function') return;
 
-    for (const evt of new Set(syncEvents)) {
-      eventSource.on(evt, () => {
-        syncSelectAndGuard({ rebuildSelect: true, runGuard: true });
-      });
-    }
+  state.eventsBound = true;
 
-    const chatUiEvents = [
-      eventTypes.MESSAGE_RECEIVED,
-      eventTypes.MESSAGE_SWIPED,
-      eventTypes.USER_MESSAGE_RENDERED,
-      eventTypes.CHAT_CHANGED,
-      'chat_id_changed',
-    ].filter(Boolean);
+  const syncEvents = [
+    eventTypes.SETTINGS_UPDATED,
+    eventTypes.CHAT_COMPLETION_SETTINGS_READY,
+    eventTypes.CONNECTION_PROFILE_LOADED,
+    'connection_profile_loaded',
+    'oai_preset_changed_after',
+  ].filter(Boolean);
 
-    for (const evt of new Set(chatUiEvents)) {
-      eventSource.on(evt, () => {
-        steeringBarCtrl?.render();
-      });
-    }
+  for (const evt of new Set(syncEvents)) {
+    eventSource.on(evt, () => {
+      syncSelectAndGuard({ rebuildSelect: true, runGuard: true });
+    });
+  }
+
+  const chatChangeEvents = [eventTypes.CHAT_CHANGED, 'chat_id_changed'].filter(Boolean);
+  for (const evt of new Set(chatChangeEvents)) {
+    eventSource.on(evt, () => {
+      handleChatChanged();
+    });
+  }
+
+  if (eventTypes.USER_MESSAGE_RENDERED) {
+    eventSource.on(eventTypes.USER_MESSAGE_RENDERED, () => {
+      steeringBarCtrl?.clearRestoreOutline?.();
+      steeringBarCtrl?.render();
+    });
+  }
+
+  const messageUiEvents = [eventTypes.MESSAGE_RECEIVED, eventTypes.MESSAGE_SWIPED].filter(Boolean);
+  for (const evt of new Set(messageUiEvents)) {
+    eventSource.on(evt, () => {
+      steeringBarCtrl?.render();
+    });
   }
 }
 
 export async function initNanoArena() {
-  if (state.initialized) return state;
+  if (state.initialized) {
+    bindDomHostListeners();
+    bindEventSourceListeners();
+    syncSelectAndGuard({ rebuildSelect: true, runGuard: true });
+    return state;
+  }
 
   const context = globalThis.SillyTavern?.getContext?.();
   if (!context) {
@@ -372,6 +587,7 @@ export async function initNanoArena() {
 
   modalCtrl = createCuratorModalController({
     getState,
+    getResumableArena: getResumableArenaSummary,
     onSelectModel: handleSelectModelFromUi,
     onSettingsChanged() {
       syncSelectAndGuard({ rebuildSelect: true, runGuard: true });
@@ -382,6 +598,12 @@ export async function initNanoArena() {
     onLaunchArena() {
       handleLaunchArena();
     },
+    onResumeArena() {
+      resumeLastArena();
+    },
+    onDiscardSavedArena() {
+      discardArenaRun();
+    },
     onSelfUpdate() {
       return handleSelfUpdate();
     },
@@ -389,6 +611,25 @@ export async function initNanoArena() {
 
   drawerCtrl = createArenaDrawerController({
     getState,
+    onPersistRun(runState, opts) {
+      persistRunSnapshot(runState, opts);
+      settingsUiCtrl?.render();
+      if (modalCtrl?.isOpen()) modalCtrl.render();
+    },
+    onMinimizeRun(runState) {
+      persistRunSnapshot(runState, { immediate: true });
+      settingsUiCtrl?.render();
+      if (modalCtrl?.isOpen()) modalCtrl.render();
+    },
+    onDiscardRun(runState) {
+      const chatId = runState?.chatId ?? getCurrentChatId();
+      if (state.activeArenaRun && (!runState || state.activeArenaRun.id === runState.id)) {
+        state.activeArenaRun = null;
+      }
+      clearSavedArenaForChat(chatId);
+      settingsUiCtrl?.render();
+      if (modalCtrl?.isOpen()) modalCtrl.render();
+    },
     async onPickWinner(runState, candId) {
       const result = await commitArenaWinner({
         runState,
@@ -399,6 +640,7 @@ export async function initNanoArena() {
         doc: globalThis.document,
       });
       state.activeArenaRun = null;
+      clearSavedArenaForChat(runState?.chatId ?? getCurrentChatId());
       settingsUiCtrl?.render();
       steeringBarCtrl?.render();
       if (modalCtrl?.isOpen()) modalCtrl.render();
@@ -412,8 +654,10 @@ export async function initNanoArena() {
         context: state.context,
       });
       state.activeArenaRun = null;
+      clearSavedArenaForChat(runState?.chatId ?? getCurrentChatId());
       settingsUiCtrl?.render();
       steeringBarCtrl?.render();
+      if (modalCtrl?.isOpen()) modalCtrl.render();
       return result;
     },
     onOpenCurator() {
@@ -460,6 +704,7 @@ export async function initNanoArena() {
 
   settingsUiCtrl = createSettingsUiController({
     getState,
+    getResumableArena: getResumableArenaSummary,
     onSettingsChanged() {
       syncSelectAndGuard({ rebuildSelect: true, runGuard: true });
     },
@@ -468,6 +713,9 @@ export async function initNanoArena() {
     },
     onLaunchArena() {
       handleLaunchArena();
+    },
+    onResumeArena() {
+      resumeLastArena();
     },
     onRefreshCatalog() {
       refreshCatalog(true);
@@ -489,7 +737,8 @@ export async function initNanoArena() {
   toolbarCtrl.render();
   settingsUiCtrl.render();
   steeringBarCtrl.render();
-  bindHostListeners();
+  bindDomHostListeners();
+  bindEventSourceListeners();
 
   // Expose safe public API for debugging, slash macros, and Playwright verification
   globalThis.SillyTavernNanoArena = {
@@ -499,6 +748,9 @@ export async function initNanoArena() {
     closeCurator: () => modalCtrl?.close(),
     selectModel: handleSelectModelFromUi,
     launchArena: handleLaunchArena,
+    resumeLastArena,
+    discardArenaRun,
+    getResumableArenaSummary,
     syncSelectAndGuard,
     openRevise: () => reviseSheetCtrl?.open(),
     openStitch: () => stitchSheetCtrl?.open(),
@@ -507,18 +759,20 @@ export async function initNanoArena() {
     checkSelfUpdate: (opts) => handleSelfUpdate(opts),
     healPresetAutoGuard: (force = true) => handleHealPresetAutoGuard(force),
     buildSamplerArenaSlots,
-    applySamplersToActiveSettings: (overrides) =>
+    applySamplersToActiveSettings: (overrides, opts = {}) =>
       applySamplersToActiveSettings(overrides, {
         context: state.context,
         openaiMod: state.openaiMod,
         doc: globalThis.document,
+        ...opts,
       }),
   };
 
-  // Automatic one-time Preset-Auto-Guard Git source metadata healer (non-blocking)
+  // Automatic one-time (or pending-recovery) Preset-Auto-Guard Git source metadata healer (non-blocking)
   if (
-    state.settings.autoHealPresetAutoGuard !== false &&
-    !state.settings.presetAutoGuardGitHealed
+    state.settings.presetAutoGuardPendingInstall ||
+    (state.settings.autoHealPresetAutoGuard !== false &&
+      !state.settings.presetAutoGuardGitHealed)
   ) {
     void handleHealPresetAutoGuard(false);
   }

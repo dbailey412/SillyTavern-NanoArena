@@ -140,26 +140,39 @@ export function parseNonStreamingJson(json) {
 }
 
 /**
- * Read a single chunk from `reader.read()` with an inactivity + wake-from-sleep watchdog
- * so Android WebView background suspension (screen-off) never hangs an SSE stream forever.
+ * Create a stall + wake-from-sleep watchdog around an arbitrary promise (such as
+ * `fetch()`, `reader.read()`, `response.json()`, or `response.text()`).
+ * Only shortens the timeout to `wakeGraceMs` when the tab/WebView was actually hidden
+ * for at least `minHiddenForWakeMs` (default 10s), so brief 1-second notification pulls
+ * or app switches never kill healthy deep-thinking streams.
  */
-async function readChunkWithWatchdog(
-  reader,
+function runWithStreamWatchdog(
+  runPromiseFn,
   {
     signal = null,
     chunkTimeoutMs = 75000,
-    wakeGraceMs = 6000,
+    wakeGraceMs = 10000,
+    minHiddenForWakeMs = undefined,
     doc = globalThis.document,
+    nowFn = Date.now,
+    onStallOrAbort = null,
   } = {},
 ) {
   if (!chunkTimeoutMs && !wakeGraceMs && !signal) {
-    return reader.read();
+    return runPromiseFn();
   }
+
+  const effectiveMinHiddenMs =
+    typeof minHiddenForWakeMs === 'number' && Number.isFinite(minHiddenForWakeMs)
+      ? Math.max(0, minHiddenForWakeMs)
+      : wakeGraceMs >= 1000
+        ? 10000
+        : 0;
 
   return new Promise((resolve, reject) => {
     let settled = false;
     let timer = null;
-    let sawHidden = doc?.visibilityState === 'hidden';
+    let hiddenAt = doc?.visibilityState === 'hidden' ? nowFn() : 0;
 
     const cleanup = () => {
       if (timer !== null) {
@@ -179,9 +192,9 @@ async function readChunkWithWatchdog(
       settled = true;
       cleanup();
       try {
-        void reader.cancel?.(err);
+        onStallOrAbort?.(err);
       } catch {
-        // Ignore cancel failure on half-closed WebView stream
+        // Ignore cleanup failure on half-closed WebView stream
       }
       reject(err);
     };
@@ -192,7 +205,7 @@ async function readChunkWithWatchdog(
       timer = setTimeout(() => {
         // If screen is currently off/hidden, wait until user wakes the screen before declaring stall
         if (doc?.visibilityState === 'hidden') {
-          sawHidden = true;
+          if (!hiddenAt) hiddenAt = nowFn();
           armTimer(chunkTimeoutMs, reason);
           return;
         }
@@ -210,10 +223,14 @@ async function readChunkWithWatchdog(
 
     function onVisibilityChange() {
       if (doc?.visibilityState === 'hidden') {
-        sawHidden = true;
-      } else if (doc?.visibilityState === 'visible' && sawHidden) {
-        // Screen just woke up — give live buffered chunks a short grace window, then release frozen streams!
-        armTimer(wakeGraceMs || 6000, 'wake');
+        if (!hiddenAt) hiddenAt = nowFn();
+      } else if (doc?.visibilityState === 'visible' && hiddenAt > 0) {
+        const hiddenDuration = Math.max(0, nowFn() - hiddenAt);
+        hiddenAt = 0;
+        if (hiddenDuration >= effectiveMinHiddenMs) {
+          // Genuine screen-off/background sleep — give buffered chunks a grace window, then release frozen sockets
+          armTimer(wakeGraceMs || 10000, 'wake');
+        }
       }
     }
 
@@ -239,20 +256,111 @@ async function readChunkWithWatchdog(
 
     armTimer(chunkTimeoutMs, 'timeout');
 
-    reader.read().then(
-      (res) => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        resolve(res);
-      },
-      (err) => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        reject(err);
+    Promise.resolve()
+      .then(runPromiseFn)
+      .then(
+        (res) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve(res);
+        },
+        (err) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(err);
+        },
+      );
+  });
+}
+
+/**
+ * Wrap `fetch()` with the same pre-header stall + wake-from-sleep watchdog so sleeping
+ * before the first HTTP header never hangs an Arena or Revise request forever.
+ */
+export async function fetchWithWatchdog(
+  fetchImpl,
+  url,
+  init = {},
+  {
+    signal = init?.signal || null,
+    chunkTimeoutMs = 75000,
+    wakeGraceMs = 10000,
+    minHiddenForWakeMs = undefined,
+    doc = globalThis.document,
+    nowFn = Date.now,
+  } = {},
+) {
+  const localAc = new AbortController();
+  const onExternalAbort = () => {
+    try {
+      localAc.abort(
+        signal?.reason instanceof Error
+          ? signal.reason
+          : Object.assign(new Error('Aborted'), { name: 'AbortError' }),
+      );
+    } catch {
+      // Ignore
+    }
+  };
+  if (signal?.aborted) {
+    onExternalAbort();
+  } else if (signal && typeof signal.addEventListener === 'function') {
+    signal.addEventListener('abort', onExternalAbort, { once: true });
+  }
+
+  try {
+    return await runWithStreamWatchdog(
+      () => fetchImpl(url, { ...init, signal: localAc.signal }),
+      {
+        signal,
+        chunkTimeoutMs,
+        wakeGraceMs,
+        minHiddenForWakeMs,
+        doc,
+        nowFn,
+        onStallOrAbort(err) {
+          try {
+            localAc.abort(err);
+          } catch {
+            // Ignore
+          }
+        },
       },
     );
+  } finally {
+    if (signal && typeof signal.removeEventListener === 'function') {
+      signal.removeEventListener('abort', onExternalAbort);
+    }
+  }
+}
+
+/**
+ * Read a single chunk from `reader.read()` with an inactivity + wake-from-sleep watchdog
+ * so Android WebView background suspension (screen-off) never hangs an SSE stream forever.
+ */
+async function readChunkWithWatchdog(
+  reader,
+  {
+    signal = null,
+    chunkTimeoutMs = 75000,
+    wakeGraceMs = 10000,
+    minHiddenForWakeMs = undefined,
+    doc = globalThis.document,
+    nowFn = Date.now,
+  } = {},
+) {
+  return runWithStreamWatchdog(() => reader.read(), {
+    signal,
+    chunkTimeoutMs,
+    wakeGraceMs,
+    minHiddenForWakeMs,
+    doc,
+    nowFn,
+    onStallOrAbort(err) {
+      void reader.cancel?.(err);
+    },
   });
 }
 
@@ -265,8 +373,10 @@ export async function readChatCompletionResponse(
     onDelta,
     signal = null,
     chunkTimeoutMs = 75000,
-    wakeGraceMs = 6000,
+    wakeGraceMs = 10000,
+    minHiddenForWakeMs = undefined,
     doc = globalThis.document,
+    nowFn = Date.now,
   } = {},
 ) {
   const contentType = String(response.headers?.get?.('content-type') || '').toLowerCase();
@@ -274,7 +384,14 @@ export async function readChatCompletionResponse(
   if (!response.ok) {
     let rawBody = '';
     try {
-      rawBody = await response.text();
+      rawBody = await runWithStreamWatchdog(() => response.text(), {
+        signal,
+        chunkTimeoutMs,
+        wakeGraceMs,
+        minHiddenForWakeMs,
+        doc,
+        nowFn,
+      });
     } catch {
       rawBody = '';
     }
@@ -293,7 +410,14 @@ export async function readChatCompletionResponse(
 
   // Non-streaming JSON response
   if (contentType.includes('application/json') && !contentType.includes('text/event-stream')) {
-    const json = await response.json();
+    const json = await runWithStreamWatchdog(() => response.json(), {
+      signal,
+      chunkTimeoutMs,
+      wakeGraceMs,
+      minHiddenForWakeMs,
+      doc,
+      nowFn,
+    });
     const result = parseNonStreamingJson(json);
     if (result.content || result.reasoning) {
       onDelta?.({
@@ -318,27 +442,51 @@ export async function readChatCompletionResponse(
       },
     });
 
-    while (true) {
-      const { value, done } = await readChunkWithWatchdog(reader, {
-        signal,
-        chunkTimeoutMs,
-        wakeGraceMs,
-        doc,
-      });
-      if (done) break;
-      const chunk = decoder.decode(value, { stream: true });
-      parser.feed(chunk);
+    try {
+      while (true) {
+        const { value, done } = await readChunkWithWatchdog(reader, {
+          signal,
+          chunkTimeoutMs,
+          wakeGraceMs,
+          minHiddenForWakeMs,
+          doc,
+          nowFn,
+        });
+        if (done) break;
+        const chunk = decoder.decode(value, { stream: true });
+        parser.feed(chunk);
+        if (streamError) throw streamError;
+      }
+      const tail = decoder.decode();
+      if (tail) parser.feed(tail);
+      const result = parser.flush();
       if (streamError) throw streamError;
+      return result;
+    } catch (err) {
+      try {
+        await reader.cancel?.(err);
+      } catch {
+        // Ignore cancel failure
+      }
+      throw err;
+    } finally {
+      try {
+        reader.releaseLock?.();
+      } catch {
+        // Ignore releaseLock failure
+      }
     }
-    const tail = decoder.decode();
-    if (tail) parser.feed(tail);
-    const result = parser.flush();
-    if (streamError) throw streamError;
-    return result;
   }
 
   // Fallback for environments returning full text body
-  const text = await response.text();
+  const text = await runWithStreamWatchdog(() => response.text(), {
+    signal,
+    chunkTimeoutMs,
+    wakeGraceMs,
+    minHiddenForWakeMs,
+    doc,
+    nowFn,
+  });
   if (text.trim().startsWith('{')) {
     const result = parseNonStreamingJson(JSON.parse(text));
     if (result.content || result.reasoning) {

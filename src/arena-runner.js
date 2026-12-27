@@ -18,6 +18,8 @@ import {
   SAMPLER_PROFILE_META,
   applySamplerOverridesToPayload,
   computeSlotSamplerSpice,
+  formatSamplerSummary,
+  sanitizeOutboundSamplersForModel,
 } from './sampler-spice.js';
 import {
   dedupeArenaSlots,
@@ -27,7 +29,11 @@ import {
   recordArenaResult,
   saveExtensionSettings,
 } from './settings.js';
-import { classifyGenerationError, readChatCompletionResponse } from './sse-parser.js';
+import {
+  classifyGenerationError,
+  fetchWithWatchdog,
+  readChatCompletionResponse,
+} from './sse-parser.js';
 import { sharedWakeLock } from './wake-lock.js';
 
 /**
@@ -401,6 +407,7 @@ export async function buildSwipeCommitData({
   source,
   characterName = 'Assistant',
   regexTransform = null,
+  context = null,
 }) {
   const successful = candidates.filter(
     (c) => c.status === 'done' && typeof c.content === 'string' && c.content.trim().length > 0,
@@ -411,6 +418,11 @@ export async function buildSwipeCommitData({
 
   let chosenIndex = successful.findIndex((c) => c.id === chosenCandidateId);
   if (chosenIndex < 0) chosenIndex = 0;
+
+  const substituteParams =
+    typeof context?.substituteParams === 'function'
+      ? (s) => context.substituteParams(s)
+      : null;
 
   const swipes = [];
   const swipeInfo = [];
@@ -427,7 +439,10 @@ export async function buildSwipeCommitData({
       processed = applyPresetOutputRegexes(cand.content, {
         presetObj: cand.presetObj,
         forDisplayOnly: false,
+        substituteParams,
       });
+      // Chain global/character AI_OUTPUT regexes after custom preset permanent scripts
+      processed = await applyAiOutputRegex(processed);
     } else {
       processed = await applyAiOutputRegex(cand.content);
     }
@@ -496,10 +511,70 @@ export async function buildSwipeCommitData({
 }
 
 /**
+ * Resolve the exact assistant message index in `chat` to append swipes onto during a reroll,
+ * or `-1` when committing as a brand-new message (NEVER overwrites a 1-message character greeting
+ * or a user/system message, and cleanly locates the target assistant turn behind trailing `is_system`).
+ */
+export function resolveArenaReplaceMessageIndex(chat, runState) {
+  if (!Array.isArray(chat) || chat.length === 0) return -1;
+
+  // Explicit false -> ALWAYS push a new assistant message (protects chat[0] greeting!)
+  if (runState?.isReroll === false) return -1;
+
+  if (runState?.isReroll === true) {
+    if (runState.replaceMessageRef) {
+      if (
+        Number.isInteger(runState.replaceMessageIndex) &&
+        chat[runState.replaceMessageIndex] === runState.replaceMessageRef &&
+        !runState.replaceMessageRef.is_user &&
+        !runState.replaceMessageRef.is_system
+      ) {
+        return runState.replaceMessageIndex;
+      }
+      const refIdx = chat.indexOf(runState.replaceMessageRef);
+      if (refIdx >= 0 && !chat[refIdx]?.is_user && !chat[refIdx]?.is_system) {
+        return refIdx;
+      }
+    }
+    if (
+      Number.isInteger(runState.replaceMessageIndex) &&
+      runState.replaceMessageIndex >= 0 &&
+      runState.replaceMessageIndex < chat.length
+    ) {
+      const target = chat[runState.replaceMessageIndex];
+      if (target && !target.is_user && !target.is_system) {
+        return runState.replaceMessageIndex;
+      }
+    }
+  }
+
+  // Legacy fallback when runState didn't set explicit boolean `isReroll`
+  if (runState?.isReroll === undefined && runState?.submittedUserMessage) {
+    return -1;
+  }
+
+  let nonSystemCount = 0;
+  let lastNonSystemIdx = -1;
+  for (let i = 0; i < chat.length; i++) {
+    if (chat[i] && !chat[i].is_system) {
+      nonSystemCount += 1;
+      lastNonSystemIdx = i;
+    }
+  }
+  if (
+    nonSystemCount >= 2 &&
+    lastNonSystemIdx >= 0 &&
+    !chat[lastNonSystemIdx].is_user
+  ) {
+    return lastNonSystemIdx;
+  }
+  return -1;
+}
+
+/**
  * Commit the chosen winner + all successful candidates as native swipes in `context.chat`,
- * persist via `await context.saveChat()`, update the UI cleanly without touching `#chat`
- * directly, record Arena leaderboard stats (model + combo), and optionally auto-adopt
- * the winning preset in SillyTavern / TauriTavern.
+ * adopt the winning preset BEFORE rendering so display-only regexes match immediately,
+ * persist via `await context.saveChat()`, emit `CHARACTER_MESSAGE_RENDERED`, and record stats.
  */
 export async function commitArenaWinner({
   runState,
@@ -511,36 +586,70 @@ export async function commitArenaWinner({
   regexTransform = null,
   adoptPresetImpl = adoptWinningPreset,
 }) {
+  // Cross-chat safety guard: refuse to write Character A's Arena result into Character B's chat
+  if (
+    runState?.chatId !== null &&
+    runState?.chatId !== undefined &&
+    context?.chatId !== null &&
+    context?.chatId !== undefined &&
+    String(runState.chatId) !== String(context.chatId)
+  ) {
+    throw new Error(
+      'Active chat changed since this Arena run started. Switch back to that chat to commit.',
+    );
+  }
+
   const { message, chosenIndex, winner, successful } = await buildSwipeCommitData({
     candidates: runState.candidates,
     chosenCandidateId,
     source: runState.source,
     characterName: context?.name2 || 'Assistant',
     regexTransform,
+    context,
   });
 
-  if (Array.isArray(context?.chat)) {
-    const lastIdx = context.chat.length - 1;
-    const lastMsg = lastIdx >= 0 ? context.chat[lastIdx] : null;
-    const replacingAssistant =
-      !runState.submittedUserMessage && lastMsg && !lastMsg.is_user && !lastMsg.is_system;
+  // Auto-Adopt Winning Preset BEFORE rendering (`addOneMessage` / `reloadCurrentChat`) so
+  // the newly rendered message immediately uses the winner's display-only styling regexes!
+  const winnerPreset = normalizePresetName(winner.effectivePresetName || winner.presetName) || '';
+  const activeBefore =
+    normalizePresetName(runState.activePresetName) || getActivePresetName(context, openaiMod, doc);
+  let adoptedPreset = null;
+  if (
+    settings?.autoAdoptWinningPreset !== false &&
+    winnerPreset &&
+    winnerPreset !== activeBefore &&
+    typeof adoptPresetImpl === 'function'
+  ) {
+    const adoptRes = await adoptPresetImpl(winnerPreset, { context, openaiMod, doc });
+    if (adoptRes?.adopted) {
+      adoptedPreset = winnerPreset;
+    }
+  }
 
-    if (replacingAssistant) {
+  if (Array.isArray(context?.chat)) {
+    const replaceIdx = resolveArenaReplaceMessageIndex(context.chat, runState);
+
+    if (replaceIdx >= 0) {
+      const targetMsg = context.chat[replaceIdx];
       // Preserve prior swipes on regeneration by appending Arena candidates as new swipes
-      const existingSwipes = Array.isArray(lastMsg.swipes) && lastMsg.swipes.length > 0
-        ? [...lastMsg.swipes]
-        : [lastMsg.mes || ''];
-      const existingSwipeInfo = Array.isArray(lastMsg.swipe_info)
-        ? [...lastMsg.swipe_info]
-        : existingSwipes.map(() => ({ send_date: lastMsg.send_date || new Date().toISOString(), extra: {} }));
+      const existingSwipes =
+        Array.isArray(targetMsg.swipes) && targetMsg.swipes.length > 0
+          ? [...targetMsg.swipes]
+          : [targetMsg.mes || ''];
+      const existingSwipeInfo = Array.isArray(targetMsg.swipe_info)
+        ? [...targetMsg.swipe_info]
+        : existingSwipes.map(() => ({
+            send_date: targetMsg.send_date || new Date().toISOString(),
+            extra: {},
+          }));
 
       const baseOffset = existingSwipes.length;
-      lastMsg.swipes = [...existingSwipes, ...message.swipes];
-      lastMsg.swipe_info = [...existingSwipeInfo, ...message.swipe_info];
-      lastMsg.swipe_id = baseOffset + chosenIndex;
-      lastMsg.mes = message.mes;
-      lastMsg.send_date = message.send_date;
-      lastMsg.extra = { ...(lastMsg.extra || {}), ...message.extra };
+      targetMsg.swipes = [...existingSwipes, ...message.swipes];
+      targetMsg.swipe_info = [...existingSwipeInfo, ...message.swipe_info];
+      targetMsg.swipe_id = baseOffset + chosenIndex;
+      targetMsg.mes = message.mes;
+      targetMsg.send_date = message.send_date;
+      targetMsg.extra = { ...(targetMsg.extra || {}), ...message.extra };
 
       if (typeof context.saveChat === 'function') {
         await context.saveChat();
@@ -549,7 +658,10 @@ export async function commitArenaWinner({
         await context.reloadCurrentChat();
       }
       if (context?.eventSource?.emit && context?.eventTypes?.MESSAGE_SWIPED) {
-        await context.eventSource.emit(context.eventTypes.MESSAGE_SWIPED, lastIdx);
+        await context.eventSource.emit(context.eventTypes.MESSAGE_SWIPED, replaceIdx);
+      }
+      if (context?.eventSource?.emit && context?.eventTypes?.CHARACTER_MESSAGE_RENDERED) {
+        await context.eventSource.emit(context.eventTypes.CHARACTER_MESSAGE_RENDERED, replaceIdx);
       }
     } else {
       context.chat.push(message);
@@ -564,6 +676,9 @@ export async function commitArenaWinner({
       }
       if (context?.eventSource?.emit && context?.eventTypes?.MESSAGE_RECEIVED) {
         await context.eventSource.emit(context.eventTypes.MESSAGE_RECEIVED, newIdx);
+      }
+      if (context?.eventSource?.emit && context?.eventTypes?.CHARACTER_MESSAGE_RENDERED) {
+        await context.eventSource.emit(context.eventTypes.CHARACTER_MESSAGE_RENDERED, newIdx);
       }
     }
   } else if (typeof context?.saveChat === 'function') {
@@ -585,23 +700,6 @@ export async function commitArenaWinner({
   );
   saveExtensionSettings(context);
 
-  // Auto-Adopt Winning Preset if enabled and winner used a different preset than active
-  const winnerPreset = normalizePresetName(winner.effectivePresetName || winner.presetName) || '';
-  const activeBefore =
-    normalizePresetName(runState.activePresetName) || getActivePresetName(context, openaiMod, doc);
-  let adoptedPreset = null;
-  if (
-    settings?.autoAdoptWinningPreset !== false &&
-    winnerPreset &&
-    winnerPreset !== activeBefore &&
-    typeof adoptPresetImpl === 'function'
-  ) {
-    const adoptRes = await adoptPresetImpl(winnerPreset, { context, openaiMod, doc });
-    if (adoptRes?.adopted) {
-      adoptedPreset = winnerPreset;
-    }
-  }
-
   return {
     winner,
     chosenIndex,
@@ -609,6 +707,325 @@ export async function commitArenaWinner({
     message,
     adoptedPreset,
   };
+}
+
+/**
+ * Execute a single Arena candidate slot (used both for initial parallel launch AND
+ * single-card `🔄 Retry` on live or localStorage-recovered Arena runs).
+ */
+export async function executeArenaCandidateSlot({
+  runState,
+  cand,
+  baselineMessages,
+  baseOai,
+  activeDirectorNote = '',
+  catalogMap,
+  settings,
+  context,
+  openaiMod,
+  fetchImpl = globalThis.fetch,
+  doc = globalThis.document,
+  onUpdate = null,
+  rng = Math.random,
+  chunkTimeoutMs = 75000,
+  wakeGraceMs = 10000,
+  minHiddenForWakeMs = undefined,
+  nowFn = Date.now,
+}) {
+  const source = runState.source || baseOai?.chat_completion_source || 'nanogpt';
+  const headers =
+    typeof context?.getRequestHeaders === 'function'
+      ? context.getRequestHeaders()
+      : { 'Content-Type': 'application/json' };
+  const wakeToken = runState.id;
+
+  const syncWakeLock = () => {
+    const anyStreaming = runState.candidates.some((c) => c.status === 'streaming');
+    if (anyStreaming) {
+      void sharedWakeLock.acquire(wakeToken);
+    } else {
+      void sharedWakeLock.release(wakeToken);
+    }
+  };
+
+  cand.startedAt = Date.now();
+  cand.finishedAt = null;
+  cand.elapsedMs = 0;
+
+  try {
+    const compiled = await compileSlotGenerationRequest({
+      slot: { id: cand.slotId, modelId: cand.modelId, presetName: cand.presetName },
+      modelId: cand.modelId,
+      tier: cand.tier,
+      baselineMessages,
+      baseOaiSettings: baseOai,
+      context,
+      openaiMod,
+      buildRequestImpl: buildModelGenerationRequest,
+      doc,
+      directorNote: activeDirectorNote,
+      directorNoteRole: settings?.directorNoteRole || 'system',
+      directorNoteDepth: settings?.directorNoteDepth ?? 0,
+      generationType: runState.generationType || 'normal',
+      excludeLastAssistant: Boolean(runState.isReroll),
+    });
+
+    cand.effectivePresetName = compiled.effectivePresetName;
+    cand.usesCustomPreset = Boolean(compiled.usesCustomPreset);
+    if (compiled.presetObj) {
+      cand.presetObj = compiled.presetObj;
+    }
+    cand.missingPresetWarning = compiled.missingRequestedPreset
+      ? `Preset "${compiled.missingRequestedPreset}" was deleted/renamed — ran with ${compiled.effectivePresetName || 'Active Preset'}.`
+      : '';
+
+    const modelMeta = catalogMap?.get(cand.modelId) || null;
+    let payload = compiled.generateData;
+
+    // Apply model-aware coupled Sampler Spice or Sampler Arena profile if active
+    const spiceResult = computeSlotSamplerSpice({
+      modelId: cand.modelId,
+      modelMeta,
+      baseSettings: compiled.slotSettings || baseOai,
+      spiceMode: runState.spiceMode || 'off',
+      samplerProfile: cand.samplerProfile,
+      slotReasoningEffort: cand.reasoningEffort,
+      rng,
+    });
+    if (spiceResult.active) {
+      payload = applySamplerOverridesToPayload(payload, spiceResult);
+      cand.samplerRegime = spiceResult.regime;
+      cand.samplerProfileLabel = spiceResult.samplerProfileLabel || cand.samplerProfileLabel;
+      cand.samplerSummary = spiceResult.samplerSummary;
+      cand.isSamplerBaseline = Boolean(spiceResult.isBaseline);
+      cand.samplerOverrides = spiceResult.isBaseline
+        ? { ...(spiceResult.baselineSnapshot || {}) }
+        : { ...(spiceResult.samplerOverrides || {}) };
+    } else {
+      cand.samplerRegime = spiceResult.regime;
+    }
+
+    // Apply per-slot reasoning choice & Reasoning-Required safety clamp
+    const effectiveSlotEffort =
+      cand.reasoningEffort ||
+      (spiceResult.active && spiceResult.samplerOverrides?.reasoning_effort
+        ? spiceResult.samplerOverrides.reasoning_effort
+        : null);
+    const reasoningGuard = applyModelReasoningGuard(payload, {
+      modelId: cand.modelId,
+      modelMeta,
+      slotReasoningEffort: effectiveSlotEffort,
+      baseSettings: compiled.slotSettings || baseOai,
+    });
+    payload = reasoningGuard.generateData;
+    cand.effectiveReasoningEffort = reasoningGuard.effectiveEffort || null;
+    cand.reasoningLabel = reasoningGuard.appliedLabel || '';
+
+    // Always-on outbound sampler sanitizer (Claude thinking temp=1 & no top_p even when spiceMode='off',
+    // strict declared-route stripping, and sampling_parameters.constraints / max_output_tokens clamping!)
+    payload = sanitizeOutboundSamplersForModel(payload, {
+      modelId: cand.modelId,
+      modelMeta,
+      baseSettings: compiled.slotSettings || baseOai,
+      reasoningInfo: reasoningGuard.info,
+    });
+
+    // Keep displayed sampler badge/overrides strictly synchronized with post-guard wire payload!
+    if (spiceResult.active && cand.samplerOverrides && typeof cand.samplerOverrides === 'object') {
+      let overridesChanged = false;
+      if (
+        'reasoning_effort' in cand.samplerOverrides &&
+        payload.reasoning_effort &&
+        cand.samplerOverrides.reasoning_effort !== payload.reasoning_effort
+      ) {
+        cand.samplerOverrides.reasoning_effort = payload.reasoning_effort;
+        overridesChanged = true;
+      }
+      if (
+        'temperature' in cand.samplerOverrides &&
+        typeof payload.temperature === 'number' &&
+        cand.samplerOverrides.temperature !== payload.temperature
+      ) {
+        cand.samplerOverrides.temperature = payload.temperature;
+        overridesChanged = true;
+      }
+      if (overridesChanged) {
+        cand.samplerSummary = formatSamplerSummary(cand.samplerOverrides, {
+          regime: cand.samplerRegime || 'open_rp',
+          isBaseline: cand.isSamplerBaseline,
+        });
+      }
+    }
+
+    const response = await fetchWithWatchdog(
+      fetchImpl,
+      '/api/backends/chat-completions/generate',
+      {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(payload),
+        signal: cand.abortController.signal,
+      },
+      {
+        signal: cand.abortController.signal,
+        chunkTimeoutMs,
+        wakeGraceMs,
+        minHiddenForWakeMs,
+        doc,
+        nowFn,
+      },
+    );
+
+    const result = await readChatCompletionResponse(response, {
+      signal: cand.abortController.signal,
+      chunkTimeoutMs,
+      wakeGraceMs,
+      minHiddenForWakeMs,
+      doc,
+      nowFn,
+      onDelta({ content, reasoning }) {
+        cand.content = content;
+        cand.reasoning = reasoning;
+        cand.wordCount = countWords(content);
+        cand.elapsedMs = Date.now() - cand.startedAt;
+        onUpdate?.(runState, { immediate: false });
+      },
+    });
+
+    cand.content = result.content;
+    cand.reasoning = result.reasoning;
+    cand.wordCount = countWords(result.content);
+    cand.finishedAt = Date.now();
+    cand.elapsedMs = cand.finishedAt - cand.startedAt;
+    cand.partial = false;
+    cand.partialNotice = '';
+    cand.error = null;
+
+    if (!cand.content.trim()) {
+      cand.status = 'error';
+      cand.error = {
+        title: 'Empty Response',
+        message: 'Model completed with no output text.',
+        hint: '',
+        aborted: false,
+      };
+    } else {
+      cand.status = 'done';
+    }
+  } catch (err) {
+    cand.finishedAt = Date.now();
+    cand.elapsedMs = cand.finishedAt - cand.startedAt;
+    const classified = classifyGenerationError(err, { tier: cand.tier, source });
+
+    // Salvage partial prose whenever non-empty text was already streamed!
+    if (typeof cand.content === 'string' && cand.content.trim().length > 0) {
+      cand.wordCount = countWords(cand.content);
+      cand.status = 'done';
+      cand.partial = true;
+      cand.error = null;
+      cand.partialNotice = classified.aborted
+        ? 'Stopped early — partial draft preserved (choose, revise, or retry).'
+        : classified.stalled
+          ? 'Stream interrupted while screen was off — partial draft preserved.'
+          : `Stream interrupted (${classified.title}) — partial draft preserved.`;
+    } else {
+      cand.partial = false;
+      cand.partialNotice = '';
+      cand.status = classified.aborted ? 'aborted' : 'error';
+      cand.error = classified;
+    }
+  } finally {
+    syncWakeLock();
+    onUpdate?.(runState, { immediate: true });
+  }
+}
+
+/**
+ * Retry a single candidate on either a live or `localStorage`-restored Arena `runState`.
+ */
+export async function retryArenaCandidate({
+  runState,
+  candId,
+  catalogMap,
+  settings,
+  context,
+  openaiMod,
+  fetchImpl = globalThis.fetch,
+  doc = globalThis.document,
+  onUpdate = null,
+  rng = Math.random,
+  chunkTimeoutMs = 75000,
+  wakeGraceMs = 10000,
+  minHiddenForWakeMs = undefined,
+  nowFn = Date.now,
+}) {
+  const target = runState?.candidates?.find?.((c) => c.id === candId);
+  if (!target || target.status === 'streaming') return null;
+
+  // Purge any prior revision/error/partial state cleanly before retrying
+  target.status = 'streaming';
+  target.partial = false;
+  target.partialNotice = '';
+  target.error = null;
+  target.content = '';
+  target.reasoning = '';
+  target.wordCount = 0;
+  target.missingPresetWarning = '';
+  delete target.originalContent;
+  delete target.revisedContent;
+  delete target.isShowingRevised;
+  delete target.revisionFeedback;
+  delete target.revisionModelId;
+  target.abortController = new AbortController();
+
+  void sharedWakeLock.acquire(runState.id);
+  onUpdate?.(runState, { immediate: true });
+
+  const baseOai = getOaiSettings(context, openaiMod) || {};
+  let baselineMessages =
+    Array.isArray(runState.baselineMessages) && runState.baselineMessages.length > 0
+      ? runState.baselineMessages
+      : null;
+
+  if (!baselineMessages) {
+    try {
+      baselineMessages = await captureAssembledMessages({
+        context,
+        openaiMod,
+        generationType: runState.generationType || 'normal',
+        excludeLastAssistant: Boolean(runState.isReroll),
+      });
+      runState.baselineMessages = baselineMessages;
+    } catch (err) {
+      target.status = 'error';
+      target.finishedAt = Date.now();
+      target.error = classifyGenerationError(err, { tier: target.tier, source: runState.source });
+      onUpdate?.(runState, { immediate: true });
+      return target;
+    }
+  }
+
+  await executeArenaCandidateSlot({
+    runState,
+    cand: target,
+    baselineMessages,
+    baseOai,
+    activeDirectorNote: runState.directorNote || '',
+    catalogMap,
+    settings,
+    context,
+    openaiMod,
+    fetchImpl,
+    doc,
+    onUpdate,
+    rng,
+    chunkTimeoutMs,
+    wakeGraceMs,
+    minHiddenForWakeMs,
+    nowFn,
+  });
+
+  return target;
 }
 
 /**
@@ -631,7 +1048,9 @@ export async function launchParallelArenaRun({
   spiceModeOverride = null,
   rng = Math.random,
   chunkTimeoutMs = 75000,
-  wakeGraceMs = 6000,
+  wakeGraceMs = 10000,
+  minHiddenForWakeMs = undefined,
+  nowFn = Date.now,
 }) {
   const baseOai = getOaiSettings(context, openaiMod) || {};
   const source = baseOai.chat_completion_source || 'nanogpt';
@@ -661,16 +1080,27 @@ export async function launchParallelArenaRun({
     ? { submitted: false, text: '' }
     : await submitUserTextareaIfNeeded(context, doc);
 
-  // Detect automatic Reroll when chat bar was empty and the latest message is an AI reply
+  // Detect automatic Reroll when chat bar was empty and the latest non-system message is an AI reply
+  // (strictly requires >= 2 non-system messages so a 1-message character greeting is NEVER overwritten!)
   const liveChat = Array.isArray(context?.chat) ? context.chat : [];
-  const nonSystemChat = liveChat.filter((m) => m && !m.is_system);
-  const lastLiveMsg = nonSystemChat.length > 0 ? nonSystemChat[nonSystemChat.length - 1] : null;
+  let nonSystemCount = 0;
+  let lastNonSystemIndex = -1;
+  for (let i = 0; i < liveChat.length; i++) {
+    if (liveChat[i] && !liveChat[i].is_system) {
+      nonSystemCount += 1;
+      lastNonSystemIndex = i;
+    }
+  }
+  const lastLiveMsg = lastNonSystemIndex >= 0 ? liveChat[lastNonSystemIndex] : null;
   const isReroll = Boolean(
     !userSubmit.submitted &&
       lastLiveMsg &&
       !lastLiveMsg.is_user &&
-      nonSystemChat.length >= 2,
+      nonSystemCount >= 2,
   );
+  const replaceMessageIndex = isReroll ? lastNonSystemIndex : null;
+  const replaceMessageRef = isReroll ? lastLiveMsg : null;
+  const replaceMessageText = isReroll ? String(lastLiveMsg?.mes || '') : '';
   const generationType = isReroll ? 'swipe' : 'normal';
 
   // Step 2: Capture baseline assembled messages ONCE via dryRun (warms World Info & extensionPrompts)
@@ -703,7 +1133,9 @@ export async function launchParallelArenaRun({
   const candidates = orderedSlots.map((slot, idx) => {
     const modelId = slot.modelId;
     const meta = catalogMap?.get(modelId) || null;
-    const tier = meta?.tier || (source === 'nanogpt' ? 'payg' : 'external');
+    // Cold-boot / offline catalog miss MUST default to `'unknown'` (never `'payg'`),
+    // preserving the user's existing `nanogpt_payg_override` instead of forcing paid billing!
+    const tier = meta?.tier || (source === 'nanogpt' ? 'unknown' : 'external');
     const requestedPreset = normalizePresetName(slot.presetName);
     const effectivePresetName = requestedPreset || activePresetName || '';
     const usesCustomPreset = Boolean(requestedPreset && requestedPreset !== activePresetName);
@@ -732,6 +1164,7 @@ export async function launchParallelArenaRun({
       samplerOverrides: {},
       isSamplerBaseline: false,
       companionWarning: lineupAnalysis.slotWarnings.get(slot.id) || null,
+      missingPresetWarning: '',
       tier,
       priceShort: meta?.priceShort || '',
       contextLabel: meta?.contextLabel || '',
@@ -754,6 +1187,7 @@ export async function launchParallelArenaRun({
 
   const runState = {
     id: `arena-${runStartedAt.toString(36)}`,
+    chatId: context?.chatId ?? null,
     source,
     activePresetName,
     spiceMode,
@@ -766,12 +1200,18 @@ export async function launchParallelArenaRun({
     startedAt: runStartedAt,
     finishedAt: null,
     isReroll,
+    replaceMessageIndex,
+    replaceMessageRef,
+    replaceMessageText,
     generationType,
     submittedUserMessage: userSubmit.submitted,
     userPromptPreview: userSubmit.text,
+    baselineMessages,
+    directorNote: activeDirectorNote,
     wasBlind: Boolean(settings?.blindMode),
     revealed: !settings?.blindMode,
     pickedCandidateId: null,
+    activeCardIndex: 0,
     candidates,
     abortAll() {
       for (const c of candidates) {
@@ -796,183 +1236,59 @@ export async function launchParallelArenaRun({
     },
   };
 
-  const headers =
-    typeof context?.getRequestHeaders === 'function'
-      ? context.getRequestHeaders()
-      : { 'Content-Type': 'application/json' };
-
   const wakeToken = runState.id;
   void sharedWakeLock.acquire(wakeToken);
 
-  function syncWakeLockForRun() {
-    const anyStreaming = candidates.some((c) => c.status === 'streaming');
-    if (anyStreaming) {
-      void sharedWakeLock.acquire(wakeToken);
-    } else {
-      void sharedWakeLock.release(wakeToken);
-    }
-  }
+  runState.retryCandidate = (candId) =>
+    retryArenaCandidate({
+      runState,
+      candId,
+      catalogMap,
+      settings,
+      context,
+      openaiMod,
+      fetchImpl,
+      doc,
+      onUpdate,
+      rng,
+      chunkTimeoutMs,
+      wakeGraceMs,
+      minHiddenForWakeMs,
+      nowFn,
+    });
 
-  async function executeSingleCandidate(cand) {
-    cand.startedAt = Date.now();
-    cand.finishedAt = null;
-    cand.elapsedMs = 0;
-    try {
-      const compiled = await compileSlotGenerationRequest({
-        slot: { id: cand.slotId, modelId: cand.modelId, presetName: cand.presetName },
-        modelId: cand.modelId,
-        tier: cand.tier,
-        baselineMessages,
-        baseOaiSettings: baseOai,
-        context,
-        openaiMod,
-        buildRequestImpl: buildModelGenerationRequest,
-        doc,
-        directorNote: activeDirectorNote,
-        directorNoteRole: settings?.directorNoteRole || 'system',
-        directorNoteDepth: settings?.directorNoteDepth ?? 0,
-        generationType,
-        excludeLastAssistant: isReroll,
-      });
-
-      if (compiled.presetObj && !cand.presetObj) {
-        cand.presetObj = compiled.presetObj;
-      }
-
-      const modelMeta = catalogMap?.get(cand.modelId) || null;
-      let payload = compiled.generateData;
-
-      // Apply model-aware coupled Sampler Spice or Sampler Arena profile if active
-      const spiceResult = computeSlotSamplerSpice({
-        modelId: cand.modelId,
-        modelMeta,
-        baseSettings: compiled.slotSettings || baseOai,
-        spiceMode,
-        samplerProfile: cand.samplerProfile,
-        rng,
-      });
-      if (spiceResult.active) {
-        payload = applySamplerOverridesToPayload(payload, spiceResult);
-        cand.samplerRegime = spiceResult.regime;
-        cand.samplerProfileLabel = spiceResult.samplerProfileLabel || cand.samplerProfileLabel;
-        cand.samplerSummary = spiceResult.samplerSummary;
-        cand.isSamplerBaseline = Boolean(spiceResult.isBaseline);
-        cand.samplerOverrides = spiceResult.isBaseline
-          ? { ...(spiceResult.baselineSnapshot || {}) }
-          : { ...(spiceResult.samplerOverrides || {}) };
-      }
-
-      // Apply per-slot reasoning choice & Reasoning-Required safety clamp (after Spice unless Spice set explicit effort)
-      const effectiveSlotEffort =
-        cand.reasoningEffort ||
-        (spiceResult.active && spiceResult.samplerOverrides?.reasoning_effort
-          ? spiceResult.samplerOverrides.reasoning_effort
-          : null);
-      const reasoningGuard = applyModelReasoningGuard(payload, {
-        modelId: cand.modelId,
-        modelMeta,
-        slotReasoningEffort: effectiveSlotEffort,
-        baseSettings: compiled.slotSettings || baseOai,
-      });
-      payload = reasoningGuard.generateData;
-      cand.effectiveReasoningEffort = reasoningGuard.effectiveEffort || null;
-      cand.reasoningLabel = reasoningGuard.appliedLabel || '';
-
-      const response = await fetchImpl('/api/backends/chat-completions/generate', {
-        method: 'POST',
-        headers,
-        body: JSON.stringify(payload),
-        signal: cand.abortController.signal,
-      });
-
-      const result = await readChatCompletionResponse(response, {
-        signal: cand.abortController.signal,
-        chunkTimeoutMs,
-        wakeGraceMs,
-        doc,
-        onDelta({ content, reasoning }) {
-          cand.content = content;
-          cand.reasoning = reasoning;
-          cand.wordCount = countWords(content);
-          cand.elapsedMs = Date.now() - cand.startedAt;
-          onUpdate?.(runState);
-        },
-      });
-
-      cand.content = result.content;
-      cand.reasoning = result.reasoning;
-      cand.wordCount = countWords(result.content);
-      cand.finishedAt = Date.now();
-      cand.elapsedMs = cand.finishedAt - cand.startedAt;
-      cand.partial = false;
-      cand.partialNotice = '';
-      cand.error = null;
-
-      if (!cand.content.trim()) {
-        cand.status = 'error';
-        cand.error = {
-          title: 'Empty Response',
-          message: 'Model completed with no output text.',
-          hint: '',
-          aborted: false,
-        };
-      } else {
-        cand.status = 'done';
-      }
-    } catch (err) {
-      cand.finishedAt = Date.now();
-      cand.elapsedMs = cand.finishedAt - cand.startedAt;
-      const classified = classifyGenerationError(err, { tier: cand.tier, source });
-
-      // Salvage partial prose whenever non-empty text was already streamed!
-      if (typeof cand.content === 'string' && cand.content.trim().length > 0) {
-        cand.wordCount = countWords(cand.content);
-        cand.status = 'done';
-        cand.partial = true;
-        cand.error = null;
-        cand.partialNotice = classified.aborted
-          ? 'Stopped early — partial draft preserved (choose, revise, or retry).'
-          : classified.stalled
-            ? 'Stream interrupted while screen was off — partial draft preserved.'
-            : `Stream interrupted (${classified.title}) — partial draft preserved.`;
-      } else {
-        cand.partial = false;
-        cand.partialNotice = '';
-        cand.status = classified.aborted ? 'aborted' : 'error';
-        cand.error = classified;
-      }
-    } finally {
-      syncWakeLockForRun();
-      onUpdate?.(runState);
-    }
-  }
-
-  runState.retryCandidate = async (candId) => {
-    const target = candidates.find((c) => c.id === candId);
-    if (!target || target.status === 'streaming') return null;
-    target.status = 'streaming';
-    target.partial = false;
-    target.partialNotice = '';
-    target.error = null;
-    target.content = '';
-    target.reasoning = '';
-    target.wordCount = 0;
-    target.abortController = new AbortController();
-    syncWakeLockForRun();
-    onUpdate?.(runState);
-    await executeSingleCandidate(target);
-    return target;
-  };
-
-  onUpdate?.(runState);
+  onUpdate?.(runState, { immediate: true });
 
   // Step 4: Fire all slot requests simultaneously via Promise.allSettled
-  const promises = candidates.map((cand) => executeSingleCandidate(cand));
+  const promises = candidates.map((cand) =>
+    executeArenaCandidateSlot({
+      runState,
+      cand,
+      baselineMessages,
+      baseOai,
+      activeDirectorNote,
+      catalogMap,
+      settings,
+      context,
+      openaiMod,
+      fetchImpl,
+      doc,
+      onUpdate,
+      rng,
+      chunkTimeoutMs,
+      wakeGraceMs,
+      minHiddenForWakeMs,
+      nowFn,
+    }),
+  );
 
   const completionPromise = Promise.allSettled(promises).then(() => {
     runState.finishedAt = Date.now();
-    syncWakeLockForRun();
-    onUpdate?.(runState);
+    const anyStreaming = candidates.some((c) => c.status === 'streaming');
+    if (!anyStreaming) {
+      void sharedWakeLock.release(wakeToken);
+    }
+    onUpdate?.(runState, { immediate: true });
     return runState;
   });
 

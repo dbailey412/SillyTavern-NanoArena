@@ -87,6 +87,7 @@ export function getTrailingAssistantChatText(context) {
 /**
  * Strip at most one trailing assistant chat reply matching `trailingReplyText` from assembled
  * OpenAI messages while keeping any preset assistant prefill / post-history prompts intact.
+ * Stops scanning backward at the first `user` turn so historical assistant replies are NEVER spliced.
  */
 export function stripTrailingAssistantReply(messages, trailingReplyText, charName = '') {
   if (!Array.isArray(messages) || messages.length < 2) return messages;
@@ -97,6 +98,7 @@ export function stripTrailingAssistantReply(messages, trailingReplyText, charNam
   const clone = structuredClone(messages);
   for (let i = clone.length - 1; i >= 0; i--) {
     const msg = clone[i];
+    if (msg?.role === 'user') break;
     if (msg?.role !== 'assistant' || typeof msg.content !== 'string') continue;
     const trimmed = msg.content.trim();
     if (trimmed === target || (prefixed && trimmed === prefixed)) {
@@ -396,6 +398,22 @@ export function assembleMessagesFromPresetObject({
   return assembled;
 }
 
+const NEUTRAL_CUSTOM_PRESET_DEFAULTS = Object.freeze({
+  temp_openai: 1.0,
+  top_p_openai: 1.0,
+  top_k_openai: 0,
+  top_a_openai: 0,
+  min_p_openai: 0,
+  repetition_penalty_openai: 1.0,
+  frequency_penalty_openai: 0,
+  presence_penalty_openai: 0,
+  reasoning_effort: '',
+  openai_reasoning_effort: '',
+  show_thoughts: false,
+  stop: [],
+  stopping_strings: [],
+});
+
 /**
  * Compile a single Arena slot's prompt messages + sampler settings without ever mutating
  * global `oai_settings.preset_settings_openai`.
@@ -421,19 +439,30 @@ export async function compileSlotGenerationRequest({
 }) {
   const activePresetName = getActivePresetName(context, openaiMod, doc);
   const requestedPreset = normalizePresetName(slot?.presetName);
-  const effectivePresetName = requestedPreset || activePresetName || '';
-  const usesCustomPreset = Boolean(requestedPreset && requestedPreset !== activePresetName);
+  let effectivePresetName = requestedPreset || activePresetName || '';
+  let usesCustomPreset = Boolean(requestedPreset && requestedPreset !== activePresetName);
   const source = baseOaiSettings?.chat_completion_source || 'nanogpt';
 
   const activePresetObj = activePresetName ? getPresetObject(activePresetName, openaiMod) : null;
   let presetObj = usesCustomPreset ? getPresetObject(requestedPreset, openaiMod) : activePresetObj;
+  let missingRequestedPreset = '';
   let slotSettings = structuredClone(baseOaiSettings || {});
   let slotMessages = null;
 
+  if (usesCustomPreset && !presetObj) {
+    // Deleted or renamed preset: fall back transparently to Active Preset instead of masquerading!
+    missingRequestedPreset = requestedPreset;
+    effectivePresetName = activePresetName || '';
+    usesCustomPreset = false;
+    presetObj = activePresetObj;
+  }
+
   if (usesCustomPreset && presetObj) {
-    // Merge preset samplers & prompt settings while strictly preserving live connection/billing fields
+    // Reset preset-controlled sampler/reasoning/stop keys to neutral defaults before overlaying `presetObj`
+    // so keys omitted by minimal preset JSON never leak from the currently active preset.
     slotSettings = {
       ...structuredClone(baseOaiSettings || {}),
+      ...structuredClone(NEUTRAL_CUSTOM_PRESET_DEFAULTS),
       ...structuredClone(presetObj),
       preset_settings_openai: requestedPreset,
       chat_completion_source: source,
@@ -555,6 +584,7 @@ export async function compileSlotGenerationRequest({
     activePresetName,
     presetObj,
     usesCustomPreset,
+    missingRequestedPreset,
   };
 }
 
@@ -577,14 +607,66 @@ export function compileRegexScriptPattern(findRegex) {
   }
 }
 
+const MUTATING_MACRO_RE =
+  /\{\{\s*(?:setvar|setglobalvar|addvar|incvar|decvar|flushvar|flushglobalvar|roll)::[^{}]*\}\}/gi;
+
+function applyRegexReplacementSafely(text, re, rawReplacement, { forDisplayOnly, substituteParams }) {
+  return text.replace(re, (...args) => {
+    const matchStr = args[0];
+    const hasNamed =
+      args.length >= 4 && typeof args[args.length - 1] === 'object' && args[args.length - 1] !== null;
+    const captures = hasNamed ? args.slice(1, -3) : args.slice(1, -2);
+
+    let tpl = rawReplacement;
+    if (tpl.includes('{{')) {
+      // Protect `{{match}}` before evaluating macros ONLY on the replacement template (never on AI prose!)
+      const MATCH_SENTINEL = '\uE010SNAMATCH\uE011';
+      tpl = tpl.replace(/\{\{\s*match\s*\}\}/gi, MATCH_SENTINEL);
+      if (forDisplayOnly) {
+        tpl = tpl.replace(MUTATING_MACRO_RE, '');
+      }
+      if (typeof substituteParams === 'function') {
+        try {
+          tpl = String(substituteParams(tpl) ?? tpl);
+        } catch {
+          // Keep original template
+        }
+      } else if (forDisplayOnly && /\{\{#if\b/i.test(tpl)) {
+        // Skip unresolved read-only macro conditionals (e.g. {{#if .preset_error}}...{{/if}})
+        return matchStr;
+      }
+      if (forDisplayOnly) {
+        tpl = tpl.replace(MUTATING_MACRO_RE, '');
+      }
+      // Expand regex capture references (`$$`, `$&`, `$1`..`$99`) and protected `{{match}}`
+      return tpl
+        .replace(/\$([&$]|\d{1,2})/g, (tok, ref) => {
+          if (ref === '$') return '$';
+          if (ref === '&') return matchStr;
+          const idx = Number(ref) - 1;
+          return idx >= 0 && idx < captures.length ? String(captures[idx] ?? '') : tok;
+        })
+        .replace(/\uE010SNAMATCH\uE011/g, matchStr);
+    }
+
+    return tpl.replace(/\$([&$]|\d{1,2})/g, (tok, ref) => {
+      if (ref === '$') return '$';
+      if (ref === '&') return matchStr;
+      const idx = Number(ref) - 1;
+      return idx >= 0 && idx < captures.length ? String(captures[idx] ?? '') : tok;
+    });
+  });
+}
+
 /**
  * Apply scoped `AI_OUTPUT` (placement 2) regex scripts embedded inside a preset object's
  * `extensions.regex_scripts`.
  *
  * - `forDisplayOnly: true` (Arena card preview): runs non-disabled, non-`promptOnly` AI_OUTPUT scripts
- *   (including `markdownOnly` display scripts).
- * - `forDisplayOnly: false` (chat swipe commit): runs only permanent (`!markdownOnly && !promptOnly`)
- *   AI_OUTPUT scripts.
+ *   (including `markdownOnly` display scripts), evaluating macros ONLY on replacement templates so
+ *   `{{setvar}}`/`{{roll}}` emitted inside raw LLM output NEVER execute against live state!
+ * - `forDisplayOnly: false` (chat swipe commit): runs permanent (`!markdownOnly && !promptOnly`)
+ *   AI_OUTPUT scripts and then chains global/character `regexMod.getRegexedString` when provided.
  */
 export function applyPresetOutputRegexes(
   rawText,
@@ -615,9 +697,11 @@ export function applyPresetOutputRegexes(
 
       const rawReplacement = String(script.replaceString ?? '');
       // Avoid mutating global chat variables during read-only Arena card previews
-      if (forDisplayOnly && /\{\{\s*(?:setvar|setglobalvar|addvar|incvar|decvar)::/i.test(rawReplacement)) {
+      if (forDisplayOnly && MUTATING_MACRO_RE.test(rawReplacement)) {
+        MUTATING_MACRO_RE.lastIndex = 0;
         continue;
       }
+      MUTATING_MACRO_RE.lastIndex = 0;
 
       let findSource = String(script.findRegex ?? '');
       if (findSource.includes('{{')) {
@@ -635,24 +719,15 @@ export function applyPresetOutputRegexes(
       const re = compileRegexScriptPattern(findSource);
       if (!re) continue;
 
-      const replacement = rawReplacement.replace(/\{\{match\}\}/gi, '$&');
       try {
-        let next = result.replace(re, replacement);
-        if (rawReplacement.includes('{{')) {
-          if (typeof substituteParams === 'function') {
-            next = String(substituteParams(next) ?? next);
-          } else if (forDisplayOnly && /\{\{#if\b/i.test(rawReplacement)) {
-            // Strip unresolved read-only macro conditional blocks (e.g. {{#if .preset_error}}...{{/if}})
-            // when no host macro engine is supplied so false setup warnings never leak into previews
-            next = result;
-          }
-        }
-        result = next;
+        result = applyRegexReplacementSafely(result, re, rawReplacement, {
+          forDisplayOnly,
+          substituteParams,
+        });
       } catch {
         // Skip broken regex script safely
       }
     }
-    return result;
   }
 
   if (

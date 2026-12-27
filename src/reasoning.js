@@ -17,11 +17,13 @@ const POSITIVE_EFFORTS = ORDERED_REASONING_EFFORTS.filter((e) => e !== 'none');
 
 export const VALID_SLOT_REASONING_MODES = new Set([
   'auto',
+  'on',
   ...ORDERED_REASONING_EFFORTS,
 ]);
 
 const EFFORT_LABELS = Object.freeze({
   none: 'Off',
+  on: 'On',
   minimal: 'Minimal',
   low: 'Low',
   medium: 'Med',
@@ -31,13 +33,13 @@ const EFFORT_LABELS = Object.freeze({
 });
 
 const THINKING_LOCKED_ID_RE =
-  /(?::thinking\b|(?:^|[\/\-_])(deepseek-r1|qwq|o1|o3|o4)(?:$|[\/\-_.:]))/i;
+  /(?:(?:[:\-_])thinking\b|(?:^|[\/\-_])(deepseek-r1|qwq|o1|o3|o4)(?:$|[\/\-_.:]))/i;
 const TOGGLEABLE_WITHOUT_NONE_ENUM_RE =
   /^(?:anthropic\/claude|google\/gemini|gemini-)/i;
 const OPENAI_EFFORT_ID_RE = /(?:^|\/)(?:o1|o3|o4|gpt-5|gpt-6)/i;
 
 /**
- * Normalize a raw reasoning effort string (handling SillyTavern aliases like `'min'` or `'off'`).
+ * Normalize a raw reasoning effort string (handling SillyTavern aliases like `'min'`, `'off'`, or `'on'`).
  */
 export function normalizeReasoningEffort(raw) {
   if (typeof raw !== 'string') return null;
@@ -45,6 +47,7 @@ export function normalizeReasoningEffort(raw) {
   if (!clean || clean === 'auto' || clean === 'default') return null;
   if (clean === 'min') return 'minimal';
   if (clean === 'off' || clean === 'disabled' || clean === 'false') return 'none';
+  if (clean === 'on' || clean === 'enabled' || clean === 'true') return 'on';
   return ORDERED_REASONING_EFFORTS.includes(clean) ? clean : null;
 }
 
@@ -130,7 +133,9 @@ export function classifyModelReasoning(modelMeta, fallbackModelId = '') {
       topParams.has('reasoning_effort') ||
       topParams.has('reasoning') ||
       topParams.has('thinking') ||
-      spParams.has('reasoning_effort'),
+      topParams.has('include_reasoning') ||
+      spParams.has('reasoning_effort') ||
+      spParams.has('include_reasoning'),
   );
 
   if (!capable) {
@@ -268,11 +273,15 @@ export function getSlotReasoningSelectSpec(modelMeta, fallbackModelId = '', curr
   } else {
     options.push({ value: '', label: '🧠 Auto' });
     options.push({ value: 'none', label: '🧠 Off' });
-    for (const eff of info.positiveEfforts) {
-      options.push({
-        value: eff,
-        label: `🧠 ${EFFORT_LABELS[eff] || eff}`,
-      });
+    if (!info.acceptsEffortParam && info.supportsIncludeReasoning && info.positiveEfforts.length === 0) {
+      options.push({ value: 'on', label: '🧠 On' });
+    } else {
+      for (const eff of info.positiveEfforts) {
+        options.push({
+          value: eff,
+          label: `🧠 ${EFFORT_LABELS[eff] || eff}`,
+        });
+      }
     }
   }
 
@@ -361,11 +370,15 @@ export function applyModelReasoningGuard(
     }
 
     let targetEffort;
-    if (explicitEffort && explicitEffort !== 'none') {
+    if (explicitEffort && explicitEffort !== 'none' && explicitEffort !== 'on') {
       targetEffort = snapPositiveEffort(explicitEffort, info.positiveEfforts);
+    } else if (explicitEffort === 'on') {
+      targetEffort = info.defaultEffort || info.lowestPositiveEffort || 'low';
     } else if (!presetEffort || presetEffort === 'none' || (presetEffort === 'minimal' && showThoughtsOff)) {
       // User runs with Reasoning Off -> clamp to lightest valid effort so it never throws HTTP 400!
       targetEffort = info.lowestPositiveEffort || info.defaultEffort || 'low';
+    } else if (presetEffort === 'on') {
+      targetEffort = info.defaultEffort || info.lowestPositiveEffort || 'low';
     } else {
       targetEffort = snapPositiveEffort(presetEffort, info.positiveEfforts);
     }
@@ -408,7 +421,10 @@ export function applyModelReasoningGuard(
 
   if (effectiveChoice) {
     if (info.acceptsEffortParam) {
-      const snapped = snapPositiveEffort(effectiveChoice, info.positiveEfforts);
+      const snapped =
+        effectiveChoice === 'on'
+          ? info.defaultEffort || info.lowestPositiveEffort || 'medium'
+          : snapPositiveEffort(effectiveChoice, info.positiveEfforts);
       next.reasoning_effort = snapped;
       if (info.supportsIncludeReasoning && explicitEffort) {
         next.include_reasoning = true;
@@ -421,7 +437,7 @@ export function applyModelReasoningGuard(
       };
     }
     delete next.reasoning_effort;
-    if (info.supportsIncludeReasoning && explicitEffort) {
+    if (info.supportsIncludeReasoning) {
       next.include_reasoning = true;
     }
     return {

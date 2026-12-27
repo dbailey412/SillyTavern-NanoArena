@@ -253,11 +253,11 @@ export function normalizeSettings(raw) {
     ? src.activePresetId
     : presets[0].id;
 
-  // Migrate seamlessly from legacy `arenaModels` when `arenaSlots` is absent/empty
+  // Migrate seamlessly from legacy `arenaModels` ONLY when `arenaSlots` is absent (respect explicit empty `[]`)
   const samplerSpiceMode = normalizeSamplerSpiceMode(src.samplerSpiceMode);
   const allowDuplicatePairs = samplerSpiceMode !== 'off';
   let arenaSlots = [];
-  if (Array.isArray(src.arenaSlots) && src.arenaSlots.length > 0) {
+  if (Array.isArray(src.arenaSlots)) {
     arenaSlots = dedupeArenaSlots(src.arenaSlots, null, { allowDuplicatePairs });
   } else if (Array.isArray(src.arenaModels) && src.arenaModels.length > 0) {
     arenaSlots = dedupeArenaSlots(
@@ -268,6 +268,7 @@ export function normalizeSettings(raw) {
   }
 
   return {
+    ...src,
     activeTierFilter: validFilters.has(src.activeTierFilter)
       ? src.activeTierFilter
       : DEFAULT_SETTINGS.activeTierFilter,
@@ -335,6 +336,10 @@ export function normalizeSettings(raw) {
       typeof src.presetAutoGuardGitHealed === 'boolean'
         ? src.presetAutoGuardGitHealed
         : DEFAULT_SETTINGS.presetAutoGuardGitHealed,
+    presetAutoGuardPendingInstall:
+      typeof src.presetAutoGuardPendingInstall === 'boolean'
+        ? src.presetAutoGuardPendingInstall
+        : DEFAULT_SETTINGS.presetAutoGuardPendingInstall,
   };
 }
 
@@ -450,6 +455,19 @@ export function addArenaSlot(
     return { added: false, reason: 'duplicate' };
   }
 
+  // When adding a same-model preset-comparison sibling (`+ Same Model`), pin any existing
+  // `null` (Follow Active) slot on that same model to the current active preset so Turn 2
+  // won't collapse into a duplicate after `autoAdoptWinningPreset` switches presets!
+  const pinnedActive = normalizePresetName(activePresetName);
+  const updatedExistingSlots =
+    chosenPreset && pinnedActive && chosenPreset !== pinnedActive
+      ? slots.map((s) =>
+          s.modelId === cleanModel && !s.presetName
+            ? { ...s, presetName: pinnedActive }
+            : s,
+        )
+      : slots;
+
   const slot = {
     id: makeSlotId('slot'),
     modelId: cleanModel,
@@ -457,7 +475,7 @@ export function addArenaSlot(
     reasoningEffort: cleanEffort,
     ...(cleanProfile ? { samplerProfile: cleanProfile } : {}),
   };
-  settings.arenaSlots = [...slots, slot];
+  settings.arenaSlots = [...updatedExistingSlots, slot];
   syncArenaModelsFromSlots(settings);
   return { added: true, reason: 'added', slot };
 }
@@ -483,9 +501,9 @@ export function updateArenaSlotPreset(settings, slotId, presetName, activePreset
   if (!target) return { updated: false, reason: 'not_found' };
 
   const allowDuplicates = normalizeSamplerSpiceMode(settings?.samplerSpiceMode) !== 'off';
-  const normalized = normalizePresetName(presetName);
-  const effectiveNew =
-    normalized && activePresetName && normalized === activePresetName ? null : normalized;
+  // Keep explicitly chosen preset names pinned as non-null strings; reserve `null` strictly
+  // for `""` ("★ Use Active Preset") so Turn-2 preset comparisons never collapse after auto-adopt.
+  const effectiveNew = normalizePresetName(presetName);
   const nextKey = makeSlotPairKey(
     target.modelId,
     effectiveNew,

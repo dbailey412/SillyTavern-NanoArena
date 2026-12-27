@@ -1,6 +1,11 @@
 import { DEFAULT_REVISE_HELPER_MODEL_ID } from './constants.js';
 import { getOaiSettings } from './curator-sync.js';
-import { commitRevisedSwipe, runSurgicalRevise } from './revise-runner.js';
+import { sharedOverlayDismiss } from './overlay-dismiss.js';
+import {
+  commitRevisedSwipe,
+  resolveHelperTarget,
+  runSurgicalRevise,
+} from './revise-runner.js';
 import { saveExtensionSettings } from './settings.js';
 import { findLatestAssistantMessage } from './stitch-engine.js';
 
@@ -24,7 +29,9 @@ export function createReviseSheetController({
 }) {
   let backdropEl = null;
   let isOpen = false;
+  let targetChatId = null;
   let targetMessageIndex = -1;
+  let targetMessageRef = null;
   let originalText = '';
   let feedbackText = '';
   let revisedText = '';
@@ -120,10 +127,22 @@ export function createReviseSheetController({
 
     if (action === 'run') {
       if (isStreaming || !feedbackText.trim()) return;
+      const baseOai = getOaiSettings(context, openaiMod) || {};
+      // Resolve target metadata BEFORE streaming so stopping mid-stream still attributes the right model/tier!
+      const resolvedTarget = resolveHelperTarget({
+        settings,
+        catalogMap,
+        baseOaiSettings: baseOai,
+      });
       isStreaming = true;
       errorMsg = '';
       revisedText = '';
-      lastRunMeta = null;
+      lastRunMeta = {
+        modelId: resolvedTarget.modelId,
+        tier: resolvedTarget.tier,
+        mode: resolvedTarget.mode,
+        source: resolvedTarget.source,
+      };
       abortController = new AbortController();
       render();
 
@@ -137,6 +156,8 @@ export function createReviseSheetController({
           openaiMod,
           signal: abortController.signal,
           onDelta({ content }) {
+            // Ignore reasoning-only deltas
+            if (!content) return;
             revisedText = content;
             const previewEl = backdropEl?.querySelector?.('[data-sna-role="revise-preview"]');
             if (previewEl) {
@@ -169,6 +190,8 @@ export function createReviseSheetController({
           tier: lastRunMeta?.tier || 'sub',
           source: lastRunMeta?.source || 'nanogpt',
           context,
+          expectedChatId: targetChatId,
+          expectedMessageRef: targetMessageRef,
         });
         close();
         onCommitted?.(res);
@@ -190,7 +213,7 @@ export function createReviseSheetController({
     const activeModel = oai?.nanogpt_model || 'Active Model';
     const mode = settings.reviseModelMode === 'active' ? 'active' : 'sub_helper';
     const helperModelId = settings.reviseHelperModelId || DEFAULT_REVISE_HELPER_MODEL_ID;
-    const subModels = (catalogModels || []).filter((m) => m.tier === 'sub').slice(0, 80);
+    const subModels = (catalogModels || []).filter((m) => m.tier === 'sub' && !m.isNonRpUtility);
 
     body.innerHTML = `
       <details class="sna-revise-original-box" open>
@@ -277,7 +300,9 @@ export function createReviseSheetController({
       return false;
     }
 
+    targetChatId = context?.chatId ?? null;
     targetMessageIndex = found.index;
+    targetMessageRef = found.message;
     originalText = String(found.message.mes || '');
     feedbackText = '';
     revisedText = '';
@@ -288,15 +313,19 @@ export function createReviseSheetController({
     ensureSheet();
     isOpen = true;
     backdropEl.classList.remove('sna-hidden');
+    sharedOverlayDismiss.push('revise-sheet', () => close());
     render();
     return true;
   }
 
   function close() {
     isOpen = false;
+    sharedOverlayDismiss.remove('revise-sheet');
     abortController?.abort();
     abortController = null;
     isStreaming = false;
+    targetChatId = null;
+    targetMessageRef = null;
     backdropEl?.classList.add('sna-hidden');
   }
 

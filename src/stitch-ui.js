@@ -1,3 +1,4 @@
+import { sharedOverlayDismiss } from './overlay-dismiss.js';
 import { detectStitchMixedFormatWarning } from './preset-assembler.js';
 import {
   JOINER_LABELS,
@@ -322,11 +323,23 @@ export function mountStitchWorkspace({
     `;
   }
 
+  let rawUndoTimer = null;
+
   root.addEventListener('input', (event) => {
     if (event.target?.matches?.('[data-sna-role="raw-textarea"]')) {
-      session.setRawText(event.target.value);
+      const nextVal = event.target.value;
+      session.setRawText(nextVal);
       const wc = root.querySelector('[data-sna-role="wordcount"]');
       if (wc) wc.textContent = `${session.getWordCount()}w`;
+      const isEmptyNow = nextVal.trim().length === 0;
+      for (const action of ['commit', 'commit-cleanup']) {
+        const btn = root.querySelector(`button[data-sna-stitch-action="${action}"]`);
+        if (btn) btn.disabled = isEmptyNow || committing;
+      }
+      clearTimeout(rawUndoTimer);
+      rawUndoTimer = setTimeout(() => {
+        session.commitRawTextEdit(nextVal);
+      }, 650);
     }
   });
 
@@ -500,6 +513,7 @@ export function createStitchSheetController({
 
   function open() {
     const { context } = getState();
+    const targetChatId = context?.chatId ?? null;
     const found = findLatestAssistantMessage(context?.chat, { minSwipes: 2 });
     if (!found) {
       onToast?.('Latest assistant reply needs at least 2 swipes to stitch.');
@@ -512,6 +526,7 @@ export function createStitchSheetController({
       return false;
     }
 
+    const targetMessageRef = found.message;
     ensureSheet();
     const bodySlot = backdropEl.querySelector('[data-sna-slot="stitch-body"]');
     const initialBaseIdx = Math.min(
@@ -538,6 +553,8 @@ export function createStitchSheetController({
             donorIds: usedDonors,
             cleanupUnused: false,
             context,
+            expectedChatId: targetChatId,
+            expectedMessageRef: targetMessageRef,
           });
           close();
           onCommitted?.(result);
@@ -554,6 +571,8 @@ export function createStitchSheetController({
             donorIds: usedDonors,
             cleanupUnused: true,
             context,
+            expectedChatId: targetChatId,
+            expectedMessageRef: targetMessageRef,
           });
           close();
           onCommitted?.(result);
@@ -566,11 +585,13 @@ export function createStitchSheetController({
 
     isOpen = true;
     backdropEl.classList.remove('sna-hidden');
+    sharedOverlayDismiss.push('stitch-sheet', () => close());
     return true;
   }
 
   function close() {
     isOpen = false;
+    sharedOverlayDismiss.remove('stitch-sheet');
     backdropEl?.classList.add('sna-hidden');
   }
 

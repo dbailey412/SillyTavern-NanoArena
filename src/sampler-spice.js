@@ -1,4 +1,5 @@
 import { getOaiSettings } from './curator-sync.js';
+import { classifyModelReasoning, normalizeReasoningEffort } from './reasoning.js';
 import { normalizePresetName, normalizeSamplerProfile, normalizeSamplerSpiceMode, saveExtensionSettings } from './settings.js';
 
 export const SAMPLER_PROFILE_META = Object.freeze({
@@ -22,10 +23,10 @@ export const SAMPLER_PROFILE_META = Object.freeze({
   },
 });
 
-const CLAUDE_RE = /claude/i;
-const OPENAI_REASONING_RE = /(^|\/)(o1|o3|o4|gpt-5)/i;
+const CLAUDE_RE = /^(?:anthropic\/)?claude-/i;
+const OPENAI_REASONING_RE = /(^|\/)(o1|o3|o4|gpt-5|gpt-6)/i;
 const CHAT_LATEST_RE = /chat-latest/i;
-const THINKING_RE = /:thinking/i;
+const THINKING_RE = /(?:[:\-_])thinking\b/i;
 const THINKING_VARIANT_RE = /(?:^|[\/\-_])(thinking|deepseek-r1|qwq)(?:$|[\/\-_.:])/i;
 const STRICT_PROPRIETARY_RE = /^(openai|anthropic|google)\//i;
 
@@ -60,8 +61,10 @@ function finiteNumber(val) {
 /**
  * Inspect NanoGPT catalog entry (`supported_parameters` & `sampling_parameters`)
  * and build a unified set of supported parameter names.
+ * On `automatic_routes` (when `nanogpt_provider` is Auto/empty), avoids unioning
+ * incompatible sub-provider parameters so Auto routing never sends unsupported samplers.
  */
-export function extractSupportedParameterInfo(modelMeta) {
+export function extractSupportedParameterInfo(modelMeta, { provider = '' } = {}) {
   const topParams = new Set();
   const samplingParams = new Set();
   const providerParams = new Set();
@@ -95,12 +98,31 @@ export function extractSupportedParameterInfo(modelMeta) {
     }
   }
 
-  const allParams = new Set([...topParams, ...samplingParams, ...providerParams]);
-  const isPartial = sp?.status === 'partial';
+  const hasPinnedProvider = Boolean(String(provider || '').trim());
+  const isAutoRoutes = sp?.scope === 'automatic_routes' && !hasPinnedProvider;
+  const includeProviderUnion = hasPinnedProvider && !isAutoRoutes;
+  const spStatus = typeof sp?.status === 'string' ? sp.status : '';
+  const isPartial = spStatus === 'partial';
+  const isUnknown = spStatus === 'unknown';
+
+  // For `automatic_routes` with Auto provider, top-level `sampling_parameters.supported_parameters`
+  // is the safe provider intersection; never pollute it with single-provider union keys.
+  const allParams = isAutoRoutes && samplingParams.size > 0
+    ? new Set([
+        ...[...topParams].filter((p) => !SAMPLING_KEY_NAMES.has(p)),
+        ...samplingParams,
+      ])
+    : new Set([
+        ...topParams,
+        ...samplingParams,
+        ...(includeProviderUnion ? providerParams : []),
+      ]);
+
   const hasAnyTopSampling = [...topParams].some((p) => SAMPLING_KEY_NAMES.has(p));
   const declaredSampling =
     !isPartial &&
-    (sp?.status === 'declared' || samplingParams.size > 0 || hasAnyTopSampling);
+    !isUnknown &&
+    (spStatus === 'declared' || samplingParams.size > 0 || hasAnyTopSampling);
 
   return {
     topParams,
@@ -108,22 +130,27 @@ export function extractSupportedParameterInfo(modelMeta) {
     providerParams,
     allParams,
     isPartial,
+    isUnknown,
+    isAutoRoutes,
+    spStatus,
     declaredSampling,
+    constraints: sp?.constraints && typeof sp.constraints === 'object' ? sp.constraints : null,
   };
 }
 
 /**
  * Classify a model into one of four safe sampler regimes:
- * - `'claude'`: vary `temperature` ONLY (`[0.65, 1.0]`), never pair with `top_p` or penalties.
+ * - `'claude'`: vary `temperature` ONLY (`[0.65, 1.0]`, or `1.0` + `reasoning_effort` when thinking is active), never pair with `top_p` or penalties.
  * - `'openai_reasoning'`: vary `reasoning_effort` (`low | medium | high`), omit `temperature`/`top_p`.
  * - `'thinking'`: tight `temperature` band (`[0.65, 0.95]`) + light `presence_penalty` (`[0, 0.20]`).
  * - `'open_rp'`: coupled inverse tail-trimming (`temperature`, `min_p`, `top_p`, gentle penalties, capped `repetition_penalty <= 1.06`).
  */
-export function classifySamplerRegime(modelId, modelMeta = null) {
+export function classifySamplerRegime(modelId, modelMeta = null, options = {}) {
   const id = String(modelId || '').trim();
-  const paramInfo = extractSupportedParameterInfo(modelMeta);
+  const ownedBy = String(modelMeta?.owned_by || '').trim().toLowerCase();
+  const paramInfo = extractSupportedParameterInfo(modelMeta, options);
 
-  if (CLAUDE_RE.test(id)) {
+  if (CLAUDE_RE.test(id) || ownedBy === 'anthropic') {
     return 'claude';
   }
 
@@ -131,10 +158,11 @@ export function classifySamplerRegime(modelId, modelMeta = null) {
     return 'openai_reasoning';
   }
 
+  const hasAnySamplingKey = [...paramInfo.allParams].some((p) => SAMPLING_KEY_NAMES.has(p));
   if (
     paramInfo.topParams.has('reasoning_effort') &&
-    !paramInfo.allParams.has('temperature') &&
-    !paramInfo.isPartial
+    paramInfo.spStatus === 'declared' &&
+    !hasAnySamplingKey
   ) {
     return 'openai_reasoning';
   }
@@ -213,6 +241,9 @@ export function formatSamplerSummary(overrides, { regime = 'open_rp', isBaseline
   if (typeof overrides.repetition_penalty === 'number' && overrides.repetition_penalty > 1) {
     parts.push(`rep:${overrides.repetition_penalty.toFixed(2)}`);
   }
+  if (overrides.reasoning_effort) {
+    parts.push(`effort:${overrides.reasoning_effort}`);
+  }
 
   const core = parts.join(' · ');
   if (regime === 'claude') {
@@ -229,6 +260,54 @@ export function formatSamplerSummary(overrides, { regime = 'open_rp', isBaseline
   return core;
 }
 
+function pickEffortFromList(allowedEfforts, profile, rng = Math.random) {
+  const list =
+    Array.isArray(allowedEfforts) && allowedEfforts.length > 0
+      ? allowedEfforts
+      : ['low', 'medium', 'high'];
+  if (profile === 'grounded') return list[0];
+  if (profile === 'expressive') return list[list.length - 1];
+  if (profile === 'balanced') {
+    if (list.includes('medium')) return 'medium';
+    return list[Math.floor((list.length - 1) / 2)];
+  }
+  return list[Math.min(list.length - 1, Math.floor(rng() * list.length))];
+}
+
+function buildUnsupportedStripKeys(regime, modelId, paramInfo) {
+  const keys = ['top_a'];
+  for (const key of SAMPLING_KEY_NAMES) {
+    if (!isParamSupported(key, regime, modelId, paramInfo) && !keys.includes(key)) {
+      keys.push(key);
+    }
+  }
+  return keys;
+}
+
+function getConstraintBounds(constraints, key) {
+  if (!constraints || typeof constraints !== 'object') return null;
+  const entry = constraints[key];
+  if (entry && typeof entry === 'object') {
+    const min = finiteNumber(entry.min ?? entry.minimum);
+    const max = finiteNumber(entry.max ?? entry.maximum);
+    if (min !== null || max !== null) return { min, max };
+  }
+  const minFlat = finiteNumber(constraints[`min_${key}`]);
+  const maxFlat = finiteNumber(constraints[`max_${key}`]);
+  if (minFlat !== null || maxFlat !== null) return { min: minFlat, max: maxFlat };
+  return null;
+}
+
+function clampByConstraints(value, key, constraints) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return value;
+  const bounds = getConstraintBounds(constraints, key);
+  if (!bounds) return value;
+  let next = value;
+  if (bounds.min !== null && next < bounds.min) next = bounds.min;
+  if (bounds.max !== null && next > bounds.max) next = bounds.max;
+  return next;
+}
+
 /**
  * Compute model-aware coupled sampler overrides for a single Arena slot.
  *
@@ -242,12 +321,15 @@ export function computeSlotSamplerSpice({
   baseSettings = {},
   spiceMode = 'off',
   samplerProfile = null,
+  slotReasoningEffort = null,
   rng = Math.random,
 } = {}) {
   const mode = normalizeSamplerSpiceMode(spiceMode);
   const profile = normalizeSamplerProfile(samplerProfile);
-  const paramInfo = extractSupportedParameterInfo(modelMeta);
-  const regime = classifySamplerRegime(modelId, modelMeta);
+  const provider = baseSettings?.nanogpt_provider || '';
+  const paramInfo = extractSupportedParameterInfo(modelMeta, { provider });
+  const regime = classifySamplerRegime(modelId, modelMeta, { provider });
+  const reasoningInfo = classifyModelReasoning(modelMeta, modelId);
   const profileMeta = profile ? SAMPLER_PROFILE_META[profile] : null;
 
   if (!profile && mode === 'off') {
@@ -270,7 +352,7 @@ export function computeSlotSamplerSpice({
   const baseFreq = finiteNumber(baseSettings?.frequency_penalty_openai);
   const baseRep = finiteNumber(baseSettings?.repetition_penalty_openai);
 
-  // 1. OpenAI Reasoning models (o1/o3/o4/gpt-5 non-chat-latest or reasoning_effort-only catalog)
+  // 1. OpenAI Reasoning models (o1/o3/o4/gpt-5/gpt-6 non-chat-latest or declared reasoning_effort-only catalog)
   if (regime === 'openai_reasoning') {
     const stripKeys = [
       'temperature',
@@ -282,14 +364,7 @@ export function computeSlotSamplerSpice({
       'frequency_penalty',
       'presence_penalty',
     ];
-    let effort = 'medium';
-    if (profile === 'grounded') effort = 'low';
-    else if (profile === 'balanced') effort = 'medium';
-    else if (profile === 'expressive') effort = 'high';
-    else {
-      const choices = ['low', 'medium', 'high'];
-      effort = choices[Math.min(choices.length - 1, Math.floor(rng() * choices.length))];
-    }
+    const effort = pickEffortFromList(reasoningInfo.positiveEfforts, profile, rng);
     const samplerOverrides = { reasoning_effort: effort };
     return {
       active: true,
@@ -303,7 +378,8 @@ export function computeSlotSamplerSpice({
     };
   }
 
-  // 2. Claude family: temperature ONLY, strictly omit top_p & all other samplers
+  // 2. Claude family: strictly omit top_p & all other samplers.
+  //    When Claude thinking is required or active, temperature MUST be 1.0 (vary reasoning_effort instead!).
   if (regime === 'claude') {
     const stripKeys = [
       'top_p',
@@ -314,8 +390,39 @@ export function computeSlotSamplerSpice({
       'frequency_penalty',
       'presence_penalty',
     ];
-    let temp;
+    const explicitEffort = normalizeReasoningEffort(slotReasoningEffort);
+    const presetEffort = normalizeReasoningEffort(
+      baseSettings?.reasoning_effort ?? baseSettings?.openai_reasoning_effort ?? null,
+    );
+    const effectiveEffort = explicitEffort ?? presetEffort;
+    const claudeThinkingActive = Boolean(
+      reasoningInfo.required ||
+        (reasoningInfo.capable && effectiveEffort && effectiveEffort !== 'none'),
+    );
     const isBaseline = profile === 'balanced';
+
+    if (claudeThinkingActive) {
+      const samplerOverrides = { temperature: 1.0 };
+      if (reasoningInfo.acceptsEffortParam) {
+        samplerOverrides.reasoning_effort = pickEffortFromList(
+          reasoningInfo.positiveEfforts,
+          profile,
+          rng,
+        );
+      }
+      return {
+        active: true,
+        regime,
+        samplerProfile: profile,
+        samplerProfileLabel: profileMeta?.label || '',
+        isBaseline,
+        samplerOverrides,
+        stripKeys,
+        samplerSummary: formatSamplerSummary(samplerOverrides, { regime, isBaseline }),
+      };
+    }
+
+    let temp;
     if (profile === 'grounded') {
       temp = 0.74;
     } else if (profile === 'balanced') {
@@ -328,6 +435,7 @@ export function computeSlotSamplerSpice({
     } else {
       temp = clamp(roundTo(0.72 + rng() * (1.0 - 0.72), 2), 0.65, 1.0);
     }
+    temp = roundTo(clampByConstraints(temp, 'temperature', paramInfo.constraints), 2);
 
     const samplerOverrides = { temperature: temp };
     return {
@@ -344,7 +452,7 @@ export function computeSlotSamplerSpice({
 
   // 3. Thinking / reasoning-locked variants that still accept temperature
   if (regime === 'thinking') {
-    const stripKeys = ['top_a'];
+    const stripKeys = buildUnsupportedStripKeys(regime, modelId, paramInfo);
     const supportsPres = isParamSupported('presence_penalty', regime, modelId, paramInfo);
     const isBaseline = profile === 'balanced';
     const samplerOverrides = {};
@@ -378,6 +486,13 @@ export function computeSlotSamplerSpice({
       }
     }
 
+    if (typeof samplerOverrides.temperature === 'number') {
+      samplerOverrides.temperature = roundTo(
+        clampByConstraints(samplerOverrides.temperature, 'temperature', paramInfo.constraints),
+        2,
+      );
+    }
+
     return {
       active: true,
       regime,
@@ -391,18 +506,18 @@ export function computeSlotSamplerSpice({
   }
 
   // 4. Open RP family (DeepSeek, GLM, Kimi, Qwen, Gemma, Llama, Mistral, MiniMax, Grok, etc.)
-  const stripKeys = ['top_a'];
+  const stripKeys = buildUnsupportedStripKeys(regime, modelId, paramInfo);
   const supportsTopP = isParamSupported('top_p', regime, modelId, paramInfo);
   const supportsMinP = isParamSupported('min_p', regime, modelId, paramInfo);
   const supportsPres = isParamSupported('presence_penalty', regime, modelId, paramInfo);
   const supportsFreq = isParamSupported('frequency_penalty', regime, modelId, paramInfo);
   const supportsRep = isParamSupported('repetition_penalty', regime, modelId, paramInfo);
 
-  // Preset Baseline profile: exact unmodified preset samplers
+  // Preset Baseline profile: exact unmodified preset samplers (still strips declared-unsupported keys)
   if (profile === 'balanced') {
     const baselineSnapshot = {
-      temperature: roundTo(baseTemp, 2),
-      ...(supportsTopP ? { top_p: roundTo(baseTopP, 2) } : {}),
+      temperature: roundTo(clampByConstraints(baseTemp, 'temperature', paramInfo.constraints), 2),
+      ...(supportsTopP ? { top_p: roundTo(clampByConstraints(baseTopP, 'top_p', paramInfo.constraints), 2) } : {}),
       ...(supportsMinP && baseMinP !== null && baseMinP > 0 ? { min_p: roundTo(baseMinP, 3) } : {}),
       ...(supportsPres && basePres !== null && basePres !== 0
         ? { presence_penalty: roundTo(basePres, 2) }
@@ -420,9 +535,9 @@ export function computeSlotSamplerSpice({
       samplerProfile: 'balanced',
       samplerProfileLabel: profileMeta.label,
       isBaseline: true,
-      samplerOverrides: {}, // Do not alter preset payload on wire!
+      samplerOverrides: {}, // Do not alter supported preset samplers on wire!
       baselineSnapshot,
-      stripKeys: [],
+      stripKeys,
       samplerSummary: formatSamplerSummary(baselineSnapshot, { regime, isBaseline: true }),
     };
   }
@@ -605,12 +720,95 @@ const OVERRIDE_TO_OAI_MAP = [
 ];
 
 /**
+ * Always-on outbound sampler sanitizer (runs even when `spiceMode === 'off'`):
+ * - Anthropic Claude: always strips `top_p`/`min_p`/`top_k`/`top_a`/penalties, clamps `temperature <= 1.0`,
+ *   and forces `temperature = 1.0` whenever Claude thinking is required or active!
+ * - OpenAI Reasoning: strips unsupported sampling parameters when sending to o1/o3/o4/gpt-5/gpt-6.
+ * - Strict / declared routes: strips unsupported samplers from preset payloads.
+ * - Honors `sampling_parameters.constraints` (`temperature`, `top_p`, `max_tokens`, etc.) and `max_output_tokens`.
+ */
+export function sanitizeOutboundSamplersForModel(
+  generateData,
+  {
+    modelId = '',
+    modelMeta = null,
+    baseSettings = null,
+    reasoningInfo = null,
+  } = {},
+) {
+  if (!generateData || typeof generateData !== 'object') return generateData;
+  const next = { ...generateData };
+  const provider = next.nanogpt_provider || baseSettings?.nanogpt_provider || '';
+  const paramInfo = extractSupportedParameterInfo(modelMeta, { provider });
+  const regime = classifySamplerRegime(modelId, modelMeta, { provider });
+  const rInfo = reasoningInfo || classifyModelReasoning(modelMeta, modelId);
+
+  if (regime === 'claude') {
+    for (const forbidden of [
+      'top_p',
+      'min_p',
+      'top_k',
+      'top_a',
+      'repetition_penalty',
+      'frequency_penalty',
+      'presence_penalty',
+    ]) {
+      delete next[forbidden];
+    }
+    const thinkingActive = Boolean(
+      rInfo.required ||
+        (typeof next.reasoning_effort === 'string' && next.reasoning_effort !== 'none') ||
+        next.include_reasoning === true ||
+        (next.thinking && typeof next.thinking === 'object' && next.thinking.type !== 'disabled'),
+    );
+    if (thinkingActive) {
+      next.temperature = 1.0;
+    } else if (typeof next.temperature === 'number' && Number.isFinite(next.temperature)) {
+      next.temperature = roundTo(clamp(next.temperature, 0, 1.0), 3);
+    }
+  } else if (regime === 'openai_reasoning') {
+    for (const forbidden of SAMPLING_KEY_NAMES) {
+      delete next[forbidden];
+    }
+  } else if (paramInfo.declaredSampling) {
+    for (const key of SAMPLING_KEY_NAMES) {
+      if (key in next && !isParamSupported(key, regime, modelId, paramInfo)) {
+        delete next[key];
+      }
+    }
+  }
+
+  // Enforce declared `sampling_parameters.constraints`
+  if (paramInfo.constraints) {
+    for (const key of [...SAMPLING_KEY_NAMES, 'max_tokens']) {
+      if (typeof next[key] === 'number' && Number.isFinite(next[key])) {
+        const clamped = clampByConstraints(next[key], key, paramInfo.constraints);
+        next[key] = key === 'max_tokens' || key === 'top_k' ? Math.round(clamped) : roundTo(clamped, 3);
+      }
+    }
+  }
+
+  // Enforce `max_output_tokens` ceiling when catalog declares it
+  if (
+    typeof modelMeta?.max_output_tokens === 'number' &&
+    modelMeta.max_output_tokens > 0 &&
+    typeof next.max_tokens === 'number' &&
+    next.max_tokens > modelMeta.max_output_tokens
+  ) {
+    next.max_tokens = Math.floor(modelMeta.max_output_tokens);
+  }
+
+  return next;
+}
+
+/**
  * Copy a candidate's winning `samplerOverrides` directly into SillyTavern's active
  * `oai_settings` (and corresponding DOM inputs when present) in 1 tap!
+ * Neutralizes conflicting samplers when applying `'claude'` or `'openai_reasoning'` recipes.
  */
 export function applySamplersToActiveSettings(
   samplerOverrides,
-  { context, openaiMod, doc = globalThis.document } = {},
+  { context, openaiMod, doc = globalThis.document, regime = null } = {},
 ) {
   if (!samplerOverrides || typeof samplerOverrides !== 'object') {
     return { applied: false, appliedKeys: [], summary: '' };
@@ -620,15 +818,7 @@ export function applySamplersToActiveSettings(
     return { applied: false, appliedKeys: [], summary: '' };
   }
 
-  const appliedKeys = [];
-  for (const { payloadKey, oaiKey, domId } of OVERRIDE_TO_OAI_MAP) {
-    if (!(payloadKey in samplerOverrides)) continue;
-    const val = samplerOverrides[payloadKey];
-    if (val === undefined || val === null) continue;
-
-    oai[oaiKey] = val;
-    appliedKeys.push(oaiKey);
-
+  const syncDomInput = (domId, val) => {
     const inputEl = doc?.getElementById?.(domId);
     if (inputEl && 'value' in inputEl) {
       inputEl.value = String(val);
@@ -639,6 +829,33 @@ export function applySamplersToActiveSettings(
         // Safe fallback in minimal DOMs
       }
     }
+  };
+
+  const appliedKeys = [];
+  for (const { payloadKey, oaiKey, domId } of OVERRIDE_TO_OAI_MAP) {
+    if (!(payloadKey in samplerOverrides)) continue;
+    const val = samplerOverrides[payloadKey];
+    if (val === undefined || val === null) continue;
+
+    oai[oaiKey] = val;
+    appliedKeys.push(oaiKey);
+    syncDomInput(domId, val);
+  }
+
+  if (regime === 'claude' || regime === 'openai_reasoning') {
+    const neutralConflicting = [
+      { oaiKey: 'top_p_openai', domId: 'top_p_openai', neutral: 1 },
+      { oaiKey: 'min_p_openai', domId: 'min_p_openai', neutral: 0 },
+      { oaiKey: 'top_k_openai', domId: 'top_k_openai', neutral: 0 },
+      { oaiKey: 'presence_penalty_openai', domId: 'presence_penalty_openai', neutral: 0 },
+      { oaiKey: 'frequency_penalty_openai', domId: 'frequency_penalty_openai', neutral: 0 },
+      { oaiKey: 'repetition_penalty_openai', domId: 'repetition_penalty_openai', neutral: 1 },
+    ];
+    for (const { oaiKey, domId, neutral } of neutralConflicting) {
+      oai[oaiKey] = neutral;
+      if (!appliedKeys.includes(oaiKey)) appliedKeys.push(oaiKey);
+      syncDomInput(domId, neutral);
+    }
   }
 
   if (appliedKeys.length > 0) {
@@ -648,6 +865,6 @@ export function applySamplersToActiveSettings(
   return {
     applied: appliedKeys.length > 0,
     appliedKeys,
-    summary: formatSamplerSummary(samplerOverrides),
+    summary: formatSamplerSummary(samplerOverrides, { regime: regime || 'open_rp' }),
   };
 }

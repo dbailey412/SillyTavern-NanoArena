@@ -18,8 +18,8 @@ function escapeHtml(str) {
 const POV_CYCLE = ['1st', '2nd', '3rd'];
 
 /**
- * Compact collapsible Composer Steering Bar mounted cleanly above `#send_form`
- * (strictly OUTSIDE `#chat` for TauriTavern `ChatSurface` virtualization safety).
+ * Compact collapsible Composer Steering Bar mounted cleanly inside `#send_form`
+ * (strictly OUTSIDE `#chat` and without mutating `#sheld` siblings for TauriTavern safety).
  */
 export function createSteeringBarController({
   getState,
@@ -39,14 +39,14 @@ export function createSteeringBarController({
 
   function ensureMounted() {
     const sendForm = doc?.getElementById?.('send_form');
-    if (!sendForm || !sendForm.parentElement) return null;
+    if (!sendForm) return null;
 
     // CRITICAL ChatSurface safety: NEVER mount inside #chat
-    if (sendForm.parentElement.id === 'chat' || sendForm.closest?.('#chat')) {
+    if (sendForm.id === 'chat' || sendForm.closest?.('#chat')) {
       return null;
     }
 
-    const existing = sendForm.parentElement.querySelector('[data-sna-component="steering-bar"]');
+    const existing = sendForm.querySelector('[data-sna-component="steering-bar"]');
     if (existing) {
       barEl = existing;
       return barEl;
@@ -56,8 +56,8 @@ export function createSteeringBarController({
     barEl.className = 'sna-steering-bar';
     barEl.setAttribute('data-sna-component', 'steering-bar');
 
-    // Insert cleanly right above #send_form (outside #chat)
-    sendForm.parentElement.insertBefore(barEl, sendForm);
+    // Mount cleanly at the top inside #send_form (zero #sheld / #chat sibling mutations!)
+    sendForm.prepend(barEl);
 
     barEl.addEventListener('click', async (event) => {
       const btn = event.target.closest('button[data-sna-steer-action]');
@@ -68,7 +68,8 @@ export function createSteeringBarController({
 
     barEl.addEventListener('input', (event) => {
       if (event.target?.matches?.('[data-sna-role="director-note-input"]')) {
-        directorNoteStore.set(event.target.value);
+        // Silent update prevents full innerHTML rebuild that would drop input focus & Gboard!
+        directorNoteStore.set(event.target.value, { silent: true });
         updateNoteIndicator();
       }
     });
@@ -90,6 +91,23 @@ export function createSteeringBarController({
         noteBtn.appendChild(dot);
       } else if (!hasNote && dot) {
         dot.remove();
+      }
+    }
+
+    // Toggle inline `✕` clear button in place without touching the focused <input>!
+    const noteRow = barEl.querySelector('[data-sna-role="director-note-row"]');
+    if (noteRow) {
+      const clearBtn = noteRow.querySelector('button[data-sna-steer-action="clear-note"]');
+      if (hasNote && !clearBtn) {
+        const btn = doc.createElement('button');
+        btn.type = 'button';
+        btn.className = 'sna-btn sna-btn-xs sna-btn-ghost';
+        btn.setAttribute('data-sna-steer-action', 'clear-note');
+        btn.setAttribute('aria-label', 'Clear Director Note');
+        btn.textContent = '✕';
+        noteRow.appendChild(btn);
+      } else if (!hasNote && clearBtn) {
+        clearBtn.remove();
       }
     }
   }
@@ -144,11 +162,13 @@ export function createSteeringBarController({
 
     const { settings, context, catalogMap, openaiMod } = getState();
     const originalOutline = textarea.value || '';
+    const startChatId = context?.chatId ?? null;
     savedOutlineForRestore = originalOutline;
     isExpanding = true;
     expandAbortController = new AbortController();
     render();
 
+    let receivedProse = false;
     try {
       const res = await runExpandOutline({
         outlineText: originalOutline,
@@ -159,21 +179,42 @@ export function createSteeringBarController({
         openaiMod,
         signal: expandAbortController.signal,
         onDelta({ content }) {
+          // Ignore reasoning-only SSE deltas so `#send_textarea` is NEVER blanked during thinking!
+          if (!content) return;
+          const liveChatId = getState().context?.chatId ?? null;
+          if (startChatId !== null && liveChatId !== null && String(startChatId) !== String(liveChatId)) {
+            return;
+          }
+          receivedProse = true;
           textarea.value = content;
           textarea.dispatchEvent(new Event('input', { bubbles: true }));
         },
       });
-      if (res.content) {
+      const liveChatId = getState().context?.chatId ?? null;
+      const sameChat =
+        startChatId === null || liveChatId === null || String(startChatId) === String(liveChatId);
+      if (sameChat && res.content && res.content.trim()) {
+        receivedProse = true;
         textarea.value = res.content;
         textarea.dispatchEvent(new Event('input', { bubbles: true }));
+      } else if (sameChat && !receivedProse) {
+        // Restore original outline if reasoning exhausted tokens with zero prose
+        textarea.value = originalOutline;
+        textarea.dispatchEvent(new Event('input', { bubbles: true }));
+        if (!originalOutline) savedOutlineForRestore = null;
       }
     } catch (err) {
+      const liveChatId = getState().context?.chatId ?? null;
+      const sameChat =
+        startChatId === null || liveChatId === null || String(startChatId) === String(liveChatId);
       if (err?.name !== 'AbortError') {
         onToast?.(`Expand failed: ${err?.message || err}`);
-        // Restore outline on hard failure if textarea stayed empty
-        if (!textarea.value && savedOutlineForRestore) {
-          textarea.value = savedOutlineForRestore;
-        }
+      }
+      // Restore original outline cleanly when aborted/failed before receiving prose
+      if (sameChat && !receivedProse) {
+        textarea.value = originalOutline;
+        textarea.dispatchEvent(new Event('input', { bubbles: true }));
+        if (!originalOutline) savedOutlineForRestore = null;
       }
     } finally {
       isExpanding = false;
@@ -281,6 +322,17 @@ export function createSteeringBarController({
     const root = ensureMounted();
     if (!root) return;
     root.classList.remove('sna-hidden');
+
+    // Never tear down the DOM while the user is actively typing in Director Note!
+    const activeEl = doc?.activeElement;
+    if (
+      activeEl &&
+      root.contains(activeEl) &&
+      activeEl.matches?.('[data-sna-role="director-note-input"]')
+    ) {
+      updateNoteIndicator();
+      return;
+    }
 
     const noteVal = directorNoteStore.get();
     const hasNote = directorNoteStore.hasNote();
@@ -408,6 +460,16 @@ export function createSteeringBarController({
       noteDrawerOpen = false;
       regenMenuOpen = false;
       render();
+    },
+    abortExpand() {
+      if (isExpanding) {
+        expandAbortController?.abort();
+        isExpanding = false;
+        expandAbortController = null;
+      }
+    },
+    clearRestoreOutline() {
+      savedOutlineForRestore = null;
     },
   };
 }
