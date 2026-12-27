@@ -235,9 +235,43 @@ export function annotateSmartFlags(models) {
 }
 
 /**
+ * Compact raw NanoGPT `sampling_parameters` so we retain declared parameter lists,
+ * constraints, status, and the union of provider-declared sampling parameters without
+ * bloating `localStorage` across 600+ models.
+ */
+function compactSamplingParameters(rawSp) {
+  if (!rawSp || typeof rawSp !== 'object') return null;
+  const out = {};
+  if (typeof rawSp.status === 'string') out.status = rawSp.status;
+  if (typeof rawSp.scope === 'string') out.scope = rawSp.scope;
+  if (Array.isArray(rawSp.supported_parameters)) {
+    out.supported_parameters = [...new Set(rawSp.supported_parameters.filter((p) => typeof p === 'string'))];
+  }
+  if (rawSp.constraints && typeof rawSp.constraints === 'object') {
+    out.constraints = rawSp.constraints;
+  }
+  if (Array.isArray(rawSp.providers) && rawSp.providers.length > 0) {
+    const union = new Set();
+    for (const prov of rawSp.providers) {
+      if (Array.isArray(prov?.supported_parameters)) {
+        for (const p of prov.supported_parameters) {
+          if (typeof p === 'string') union.add(p);
+        }
+      }
+    }
+    if (union.size > 0) {
+      out.provider_supported_parameters = [...union];
+    }
+  } else if (Array.isArray(rawSp.provider_supported_parameters)) {
+    out.provider_supported_parameters = [...new Set(rawSp.provider_supported_parameters)];
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+/**
  * Merge `/api/subscription/v1/models` and `/api/v1/models?detailed=true` into a unified,
  * normalized array of model records with `tier: 'sub' | 'payg'`, formatted pricing,
- * and smart filter annotations.
+ * parameter metadata, and smart filter annotations.
  */
 export function mergeNanoGptCatalogs(subResponse, detailedResponse) {
   const subList = Array.isArray(subResponse?.data) ? subResponse.data : [];
@@ -265,6 +299,10 @@ export function mergeNanoGptCatalogs(subResponse, detailedResponse) {
       capabilities: raw.capabilities || {},
       architecture: raw.architecture || null,
       subscription: raw.subscription || { included: isSub },
+      supported_parameters: Array.isArray(raw.supported_parameters)
+        ? [...new Set(raw.supported_parameters.filter((p) => typeof p === 'string'))]
+        : null,
+      sampling_parameters: compactSamplingParameters(raw.sampling_parameters),
       icon_url: raw.icon_url || null,
       retirement_date: raw.retirement_date || null,
       tier,
@@ -294,6 +332,8 @@ export function mergeNanoGptCatalogs(subResponse, detailedResponse) {
       capabilities: {},
       architecture: null,
       subscription: { included: true },
+      supported_parameters: null,
+      sampling_parameters: null,
       icon_url: null,
       retirement_date: null,
       tier: 'sub',
@@ -426,7 +466,7 @@ export function readCatalogCache(storage = globalThis.localStorage, now = Date.n
     const raw = storage.getItem(CATALOG_CACHE_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw);
-    if (!parsed || !Array.isArray(parsed.models) || typeof parsed.fetchedAt !== 'number') {
+    if (!parsed || parsed.version !== 2 || !Array.isArray(parsed.models) || typeof parsed.fetchedAt !== 'number') {
       return null;
     }
     const isFresh = now - parsed.fetchedAt < CATALOG_CACHE_TTL_MS;
@@ -440,7 +480,7 @@ export function writeCatalogCache(models, storage = globalThis.localStorage, now
   try {
     if (!storage) return;
     const payload = {
-      version: 1,
+      version: 2,
       fetchedAt: now,
       models,
     };

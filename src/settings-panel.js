@@ -1,14 +1,21 @@
 import { computeCatalogCounts } from './catalog.js';
-import { DEFAULT_REVISE_HELPER_MODEL_ID, MAX_ARENA_MODELS, MIN_ARENA_MODELS } from './constants.js';
+import {
+  DEFAULT_REVISE_HELPER_MODEL_ID,
+  EXTENSION_VERSION,
+  MAX_ARENA_MODELS,
+  MIN_ARENA_MODELS,
+} from './constants.js';
 import {
   DISPLAY_REGEX_INFO_TEXT,
   analyzeLineupPresets,
   getActivePresetName,
   listAvailablePresets,
 } from './preset-assembler.js';
+import { SAMPLER_PROFILE_META } from './sampler-spice.js';
 import {
   addArenaSlot,
   getArenaSlots,
+  normalizeSamplerSpiceMode,
   removeArenaSlot,
   saveExtensionSettings,
   updateArenaSlotPreset,
@@ -31,6 +38,8 @@ export function createSettingsUiController({
   onOpenRevise,
   onOpenStitch,
   onRemoveLegacyGuidedGenerations,
+  onSelfUpdate,
+  onHealPresetAutoGuard,
   doc = globalThis.document,
 }) {
   let settingsPanelEl = null;
@@ -53,7 +62,7 @@ export function createSettingsUiController({
     settingsPanelEl.setAttribute('data-sna-component', 'settings-panel');
     settingsPanelEl.innerHTML = `
       <div class="inline-drawer-toggle inline-drawer-header sna-drawer-header">
-        <b>⚔️ NanoGPT Curator &amp; Arena v2.1</b>
+        <b>⚔️ NanoGPT Curator &amp; Arena v${EXTENSION_VERSION}</b>
         <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
       </div>
       <div class="inline-drawer-content sna-drawer-content" data-sna-slot="settings-content"></div>
@@ -77,6 +86,8 @@ export function createSettingsUiController({
       else if (action === 'open-revise') onOpenRevise?.();
       else if (action === 'open-stitch') onOpenStitch?.();
       else if (action === 'remove-legacy-gg') onRemoveLegacyGuidedGenerations?.(true);
+      else if (action === 'self-update') onSelfUpdate?.();
+      else if (action === 'heal-preset-auto-guard') onHealPresetAutoGuard?.(true);
       else if (action === 'settings-add-same') {
         const { settings, context, openaiMod } = getState();
         const activePreset = getActivePresetName(context, openaiMod, doc);
@@ -131,6 +142,8 @@ export function createSettingsUiController({
           settings.reviseModelMode = val === 'active' ? 'active' : 'sub_helper';
         } else if (key === 'reviseHelperModelId' && val) {
           settings.reviseHelperModelId = val;
+        } else if (key === 'samplerSpiceMode') {
+          settings.samplerSpiceMode = normalizeSamplerSpiceMode(val);
         }
       }
       saveExtensionSettings(context);
@@ -146,7 +159,7 @@ export function createSettingsUiController({
     const slot = settingsPanelEl.querySelector('[data-sna-slot="settings-content"]');
     if (!slot) return;
 
-    const { catalogModels, catalogMap, settings, context, openaiMod } = getState();
+    const { catalogModels, catalogMap, settings, context, openaiMod, isCheckingUpdate } = getState();
     const counts = computeCatalogCounts(catalogModels, settings);
     const activePreset = getActivePresetName(context, openaiMod, doc);
     const availablePresets = listAvailablePresets(openaiMod, doc);
@@ -155,6 +168,7 @@ export function createSettingsUiController({
     const analysis = analyzeLineupPresets(slots, activePreset);
     const subModels = (catalogModels || []).filter((m) => m.tier === 'sub').slice(0, 80);
     const helperId = settings.reviseHelperModelId || DEFAULT_REVISE_HELPER_MODEL_ID;
+    const curSpice = normalizeSamplerSpiceMode(settings.samplerSpiceMode);
     const activeLabel = activePreset
       ? `★ Use Active Preset (${activePreset})`
       : '★ Use Active Preset';
@@ -167,6 +181,10 @@ export function createSettingsUiController({
           ${slots
             .map((s, idx) => {
               const meta = catalogMap.get(s.modelId);
+              const profileInfo = s.samplerProfile ? SAMPLER_PROFILE_META[s.samplerProfile] : null;
+              const profileBadge = profileInfo
+                ? `<span class="sna-badge sna-badge-sampler-profile">${escapeHtml(profileInfo.badge)}</span>`
+                : '';
               const warn = analysis.slotWarnings.get(s.id);
               const opts = [
                 `<option value="" ${!s.presetName ? 'selected' : ''}>${escapeHtml(activeLabel)}</option>`,
@@ -180,6 +198,7 @@ export function createSettingsUiController({
                   <div class="sna-slot-row-info">
                     <span class="sna-slot-num">#${idx + 1}</span>
                     <span class="sna-slot-model-name">${escapeHtml(meta?.name || s.modelId)}</span>
+                    ${profileBadge}
                     ${warn ? `<span class="sna-badge sna-badge-warn" title="${escapeHtml(warn.message)}">⚠️</span>` : ''}
                   </div>
                   <div class="sna-slot-row-controls">
@@ -265,9 +284,21 @@ export function createSettingsUiController({
           <input type="checkbox" data-sna-setting="autoRemoveGuidedGenerations" ${settings.autoRemoveGuidedGenerations ? 'checked' : ''} />
           <span>Auto-remove legacy GuidedGenerations-Extension on startup</span>
         </label>
+        <label class="sna-check-row">
+          <input type="checkbox" data-sna-setting="autoHealPresetAutoGuard" ${settings.autoHealPresetAutoGuard !== false ? 'checked' : ''} />
+          <span>Auto-repair Preset-Auto-Guard Git link on startup (fixes 'Update all')</span>
+        </label>
       </div>
 
       <div class="sna-settings-helper-box">
+        <div class="sna-settings-helper-row">
+          <label class="sna-muted" for="sna_settings_spice_mode">🎲 Sampler Spice:</label>
+          <select id="sna_settings_spice_mode" class="sna-select-compact" data-sna-setting="samplerSpiceMode">
+            <option value="off" ${curSpice === 'off' ? 'selected' : ''}>Off (exact preset samplers)</option>
+            <option value="subtle" ${curSpice === 'subtle' ? 'selected' : ''}>Subtle (±10% coupled)</option>
+            <option value="wildcard" ${curSpice === 'wildcard' ? 'selected' : ''}>Wildcard (Coupled Safe-Band)</option>
+          </select>
+        </div>
         <div class="sna-settings-helper-row">
           <label class="sna-muted" for="sna_settings_revise_mode">Revise / Expand Model:</label>
           <select id="sna_settings_revise_mode" class="sna-select-compact" data-sna-setting="reviseModelMode">
@@ -288,6 +319,21 @@ export function createSettingsUiController({
           <datalist id="sna_settings_sub_datalist">
             ${subModels.map((m) => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.name)}</option>`).join('')}
           </datalist>
+        </div>
+        <div class="sna-settings-update-row">
+          <button
+            type="button"
+            class="sna-btn sna-btn-sm sna-btn-accent"
+            data-sna-settings-action="self-update"
+            ${isCheckingUpdate ? 'disabled' : ''}
+          >${isCheckingUpdate ? '⏳ Checking...' : '⬆ Check for NanoArena Update'}</button>
+          <span class="sna-version-badge">v${EXTENSION_VERSION}</span>
+          <button
+            type="button"
+            class="sna-btn sna-btn-sm sna-btn-ghost"
+            data-sna-settings-action="heal-preset-auto-guard"
+          >🔧 Repair Preset-Auto-Guard Git Link</button>
+          <span class="sna-muted">${settings.presetAutoGuardGitHealed ? 'Git linked' : 'Pending check'}</span>
         </div>
         <div class="sna-settings-legacy-row">
           <button type="button" class="sna-btn sna-btn-sm sna-btn-ghost" data-sna-settings-action="remove-legacy-gg">

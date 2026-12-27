@@ -35,6 +35,11 @@ const MOCK_DETAILED_CATALOG = {
       context_length: 262144,
       pricing: { prompt: 0.1, completion: 0.4, currency: 'USD', unit: 'per_million_tokens' },
       capabilities: { reasoning: true, vision: false },
+      supported_parameters: ['temperature', 'top_p', 'min_p', 'presence_penalty', 'frequency_penalty', 'repetition_penalty'],
+      sampling_parameters: {
+        status: 'declared',
+        supported_parameters: ['temperature', 'top_p', 'min_p', 'presence_penalty', 'frequency_penalty', 'repetition_penalty'],
+      },
       subscription: { included: true },
     },
     {
@@ -43,6 +48,11 @@ const MOCK_DETAILED_CATALOG = {
       context_length: 262144,
       pricing: { prompt: 0.25, completion: 0.9, currency: 'USD', unit: 'per_million_tokens' },
       capabilities: { reasoning: true, vision: false },
+      supported_parameters: ['temperature', 'top_p', 'min_p', 'presence_penalty', 'frequency_penalty', 'repetition_penalty'],
+      sampling_parameters: {
+        status: 'declared',
+        supported_parameters: ['temperature', 'top_p', 'min_p', 'presence_penalty', 'frequency_penalty', 'repetition_penalty'],
+      },
       subscription: { included: true },
     },
     {
@@ -264,7 +274,7 @@ function buildMockHostHtml() {
 
 function startMockServer() {
   const generationRequests = [];
-  const legacyCalls = { discover: 0, deletes: [] };
+  const legacyCalls = { discover: 0, deletes: [], versions: [], installs: [], updates: [] };
 
   const server = http.createServer(async (req, res) => {
     const urlPath = (req.url || '/').split('?')[0];
@@ -282,7 +292,34 @@ function startMockServer() {
         JSON.stringify([
           { name: 'third-party/SillyTavern-NanoArena', type: 'local' },
           { name: 'third-party/GuidedGenerations-Extension', type: 'local' },
+          { name: 'third-party/Preset-Auto-Guard', type: 'local' },
         ]),
+      );
+      return;
+    }
+
+    if (urlPath === '/api/extensions/version' && req.method === 'POST') {
+      let bodyStr = '';
+      for await (const chunk of req) bodyStr += chunk;
+      const body = JSON.parse(bodyStr || '{}');
+      legacyCalls.versions.push(body);
+      if (String(body.extensionName || '').includes('Preset-Auto-Guard')) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            error: 'Extension source metadata is missing. Reinstall this extension to enable updates.',
+          }),
+        );
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          currentBranchName: 'main',
+          currentCommitHash: 'abc1234',
+          isUpToDate: true,
+          remoteUrl: 'https://github.com/dbailey412/SillyTavern-NanoArena',
+        }),
       );
       return;
     }
@@ -294,6 +331,32 @@ function startMockServer() {
       legacyCalls.deletes.push(body);
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+
+    if (urlPath === '/api/extensions/install' && req.method === 'POST') {
+      let bodyStr = '';
+      for await (const chunk of req) bodyStr += chunk;
+      const body = JSON.parse(bodyStr || '{}');
+      legacyCalls.installs.push(body);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          display_name: 'Preset Auto-Guard',
+          version: '1.2.0',
+          folderName: 'Preset-Auto-Guard',
+        }),
+      );
+      return;
+    }
+
+    if (urlPath === '/api/extensions/update' && req.method === 'POST') {
+      let bodyStr = '';
+      for await (const chunk of req) bodyStr += chunk;
+      const body = JSON.parse(bodyStr || '{}');
+      legacyCalls.updates.push(body);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ isUpToDate: true, shortCommitHash: 'v220abc' }));
       return;
     }
 
@@ -421,6 +484,12 @@ function startMockServer() {
       generationRequests.push({
         model: body.model,
         temperature: body.temperature,
+        top_p: body.top_p,
+        min_p: body.min_p,
+        presence_penalty: body.presence_penalty,
+        frequency_penalty: body.frequency_penalty,
+        repetition_penalty: body.repetition_penalty,
+        reasoning_effort: body.reasoning_effort,
         nanogpt_payg_override: body.nanogpt_payg_override,
         messages: body.messages || [],
         messagesCount: body.messages?.length || 0,
@@ -542,7 +611,18 @@ async function runSmokeTest() {
 
     page.on('pageerror', (err) => pageErrors.push(err.message));
     page.on('console', (msg) => {
-      if (msg.type() === 'error') consoleErrors.push(msg.text());
+      if (msg.type() === 'error') {
+        const locUrl = msg.location()?.url || '';
+        // Ignore the single intentional HTTP 400 from mocked `/api/extensions/version`
+        // simulating `.git`-less `Preset-Auto-Guard`
+        if (
+          locUrl.endsWith('/api/extensions/version') &&
+          msg.text().includes('status of 400')
+        ) {
+          return;
+        }
+        consoleErrors.push(msg.text());
+      }
     });
 
     await page.route('https://nano-gpt.com/api/subscription/v1/models', (route) => {
@@ -562,19 +642,35 @@ async function runSmokeTest() {
 
     await page.goto(baseUrl, { waitUntil: 'networkidle' });
 
-    // Wait for catalog load & automatic legacy GuidedGenerations cleanup
+    // Wait for catalog load, automatic legacy GuidedGenerations cleanup & Preset-Auto-Guard Git healer
     await page.waitForSelector('.sna-curator-toolbar [data-sna-role="billing-badge"]');
     await page.waitForFunction(() => window.SillyTavernNanoArena?.getState()?.catalogModels?.length === 7);
     await page.waitForFunction(
       () => window.SillyTavernNanoArena?.getState()?.settings?.guidedGenerationsRemoved === true,
     );
+    await page.waitForFunction(
+      () => window.SillyTavernNanoArena?.getState()?.settings?.presetAutoGuardGitHealed === true,
+    );
 
-    // 1. Verify Automatic One-Time GuidedGenerations-Extension Removal
-    assert.equal(legacyCalls.discover, 1, 'Expected /api/extensions/discover called once');
-    assert.equal(legacyCalls.deletes.length, 1, 'Expected /api/extensions/delete called once');
+    // 1. Verify Automatic One-Time GuidedGenerations-Extension Removal + Preset-Auto-Guard Git Healer
+    assert.ok(legacyCalls.discover >= 2, 'Expected /api/extensions/discover called for cleanup & git healer');
+    assert.ok(
+      legacyCalls.deletes.some((d) => d.extensionName === 'third-party/GuidedGenerations-Extension'),
+      'Expected GuidedGenerations-Extension deleted',
+    );
+    assert.ok(
+      legacyCalls.versions.some((v) => String(v.extensionName).includes('Preset-Auto-Guard')),
+      'Expected /api/extensions/version checked for Preset-Auto-Guard',
+    );
+    assert.ok(
+      legacyCalls.deletes.some((d) => String(d.extensionName).includes('Preset-Auto-Guard')),
+      'Expected .git-less Preset-Auto-Guard deleted prior to GitHub reinstall',
+    );
+    assert.equal(legacyCalls.installs.length, 1, 'Expected /api/extensions/install called once for Preset-Auto-Guard');
     assert.equal(
-      legacyCalls.deletes[0].extensionName,
-      'third-party/GuidedGenerations-Extension',
+      legacyCalls.installs[0].url,
+      'https://github.com/dbailey412/Preset-Auto-Guard',
+      'Preset-Auto-Guard must be reinstalled from https://github.com/dbailey412/Preset-Auto-Guard',
     );
     const ggRemovalState = await page.evaluate(() => ({
       ggBtnDisplay: document.getElementById('gg_menu_button').style.display,
@@ -952,21 +1048,131 @@ async function runSmokeTest() {
     assert.ok(finalPresetCheck.swipePresets.includes('DEUS EX MACHINA V5.0'));
     assert.equal(finalPresetCheck.comboCount, 3, 'Combo leaderboard should track all 3 tested Model×Preset combos');
 
-    // 11. CRITICAL: Verify ZERO unauthorized custom elements were ever inserted directly inside #chat
+    // 11. v2.2.0 E2E: Built-In 1-Tap `⬆ Update` button + `🎲 Sampler Arena (3 Coupled Vibes)` Blind Mode -> Reveal -> Apply Samplers -> Pick!
+    await page.click('.sna-curator-toolbar button[data-sna-action="open-curator"]');
+    await page.waitForSelector('[data-sna-component="curator-modal"]:not(.sna-hidden)');
+
+    // 11a. Click `⬆ Update` inside Curator header -> verify `/api/extensions/update` called cleanly & toast shown
+    const preUpdateCalls = legacyCalls.updates.length;
+    await page.click('[data-sna-component="curator-modal"] button[data-sna-modal-action="self-update"]');
+    await page.waitForFunction(() => {
+      const t = document.querySelector('[data-sna-component="toast"]');
+      return t && t.textContent.includes('NanoArena v2.2.0 is already on the latest commit');
+    });
+    assert.equal(legacyCalls.updates.length, preUpdateCalls + 1, 'Expected /api/extensions/update called once');
+
+    // 11b. Select a deepseek open_rp model as active via Curator modal `Use` button and tap 1-Tap `🎲 Sampler Arena`
+    await page.click(
+      '[data-sna-component="curator-modal"] button[data-sna-modal-action="use"][data-sna-model-id="deepseek/deepseek-v4-flash"]',
+    );
+    await page.click('[data-sna-component="curator-modal"] button[data-sna-modal-action="build-sampler-arena"]');
+
+    const samplerSlotProfiles = await page.evaluate(() =>
+      window.SillyTavernNanoArena.getState().settings.arenaSlots.map((s) => s.samplerProfile),
+    );
     assert.deepEqual(
-      finalPresetCheck.unauthorizedChatMutations,
+      samplerSlotProfiles,
+      ['grounded', 'balanced', 'expressive'],
+      '1-Tap Sampler Arena should populate 3 coupled profile slots',
+    );
+
+    // Ensure Blind Mode is checked, then launch Sampler Arena!
+    await page.check('[data-sna-component="curator-modal"] input[data-sna-toggle="blindMode"]');
+    const preSamplerArenaCount = generationRequests.length;
+    await page.click('[data-sna-component="curator-modal"] button[data-sna-modal-action="arena-launch"]');
+
+    await page.waitForSelector('[data-sna-component="arena-drawer"]:not(.sna-hidden)');
+    await page.waitForFunction(() => document.querySelectorAll('.sna-arena-card.sna-status-done').length === 3);
+
+    const samplerReqs = generationRequests.slice(preSamplerArenaCount).filter((r) => r.kind === 'arena');
+    assert.equal(samplerReqs.length, 3, 'Expected 3 concurrent Sampler Arena requests');
+    const samplerTemps = samplerReqs.map((r) => r.temperature).sort((a, b) => a - b);
+    assert.equal(samplerTemps[0], 0.78, 'Expected Grounded profile temp 0.78');
+    assert.equal(samplerTemps[2], 1.2, 'Expected Expressive profile temp 1.20');
+    const hotSamplerReq = samplerReqs.find((r) => r.temperature === 1.2);
+    assert.equal(hotSamplerReq.min_p, 0.09, 'Expressive profile must couple min_p=0.09');
+    assert.equal(hotSamplerReq.top_p, 0.89, 'Expressive profile must couple top_p=0.89');
+
+    // Verify Blind Mode hides sampler recipes AND profile labels until revealed
+    const blindSamplerCheck = await page.evaluate(() => ({
+      samplerBadges: document.querySelectorAll('[data-sna-role="candidate-sampler-badge"]').length,
+      profileBadges: document.querySelectorAll('[data-sna-role="candidate-profile-badge"]').length,
+      applyBtns: document.querySelectorAll('button[data-sna-arena-action="apply-samplers"]').length,
+    }));
+    assert.equal(blindSamplerCheck.samplerBadges, 0, 'Blind Mode must mask sampler recipe badges');
+    assert.equal(blindSamplerCheck.profileBadges, 0, 'Blind Mode must mask profile labels');
+    assert.equal(blindSamplerCheck.applyBtns, 0, 'Apply Samplers button must stay hidden while blind');
+
+    // Reveal -> verify sampler recipes & profile labels appear, test 1-Tap `🎛 Apply Samplers` on Expressive card, then Pick!
+    await page.click('button[data-sna-arena-action="reveal"]');
+    const revealedSamplerInfo = await page.evaluate(() => {
+      const cards = [...document.querySelectorAll('.sna-arena-card')];
+      const exprCard = cards.find((c) => c.textContent.includes('Expressive'));
+      return {
+        samplerBadges: document.querySelectorAll('[data-sna-role="candidate-sampler-badge"]').length,
+        profileBadges: document.querySelectorAll('[data-sna-role="candidate-profile-badge"]').length,
+        exprCandId: exprCard?.dataset.snaCardId || '',
+        exprBadgeText: exprCard?.querySelector('[data-sna-role="candidate-sampler-badge"]')?.textContent || '',
+      };
+    });
+    assert.equal(revealedSamplerInfo.samplerBadges, 3, 'All 3 sampler recipes should appear after reveal');
+    assert.equal(revealedSamplerInfo.profileBadges, 3, 'All 3 profile labels should appear after reveal');
+    assert.ok(revealedSamplerInfo.exprBadgeText.includes('T:1.20'), 'Expressive recipe should show T:1.20');
+
+    // Click 1-Tap `🎛 Apply Samplers` on Expressive card -> verify oai_settings updated!
+    await page.evaluate((id) => {
+      document
+        .querySelector(`button[data-sna-arena-action="apply-samplers"][data-sna-cand-id="${id}"]`)
+        ?.click();
+    }, revealedSamplerInfo.exprCandId);
+    const appliedOai = await page.evaluate(() => ({
+      temp: window.__openaiMod.oai_settings.temp_openai,
+      topP: window.__openaiMod.oai_settings.top_p_openai,
+      minP: window.__openaiMod.oai_settings.min_p_openai,
+      pres: window.__openaiMod.oai_settings.presence_penalty_openai,
+    }));
+    assert.equal(appliedOai.temp, 1.2);
+    assert.equal(appliedOai.topP, 0.89);
+    assert.equal(appliedOai.minP, 0.09);
+    assert.equal(appliedOai.pres, 0.22);
+
+    // Pick Expressive winner -> verify sampler_summary & sampler_overrides persisted on message & swipe_info
+    await page.evaluate((id) => {
+      document
+        .querySelector(`button[data-sna-arena-action="pick"][data-sna-cand-id="${id}"]`)
+        ?.click();
+    }, revealedSamplerInfo.exprCandId);
+    await page.waitForSelector('[data-sna-component="arena-drawer"]', { state: 'hidden' });
+
+    const finalV22Check = await page.evaluate(() => {
+      const ctx = window.SillyTavern.getContext();
+      const last = ctx.chat.at(-1);
+      return {
+        samplerSummary: last?.extra?.sampler_summary || '',
+        samplerTemp: last?.extra?.sampler_overrides?.temperature || null,
+        swipeSamplerCount: (last?.swipe_info || []).filter((s) => Boolean(s?.extra?.sampler_summary)).length,
+        unauthorizedChatMutations: window.__unauthorizedChatMutations,
+      };
+    });
+    assert.ok(finalV22Check.samplerSummary.includes('T:1.20'));
+    assert.equal(finalV22Check.samplerTemp, 1.2);
+    assert.ok(finalV22Check.swipeSamplerCount >= 3);
+
+    // 12. CRITICAL: Verify ZERO unauthorized custom elements were ever inserted directly inside #chat
+    assert.deepEqual(
+      finalV22Check.unauthorizedChatMutations,
       [],
-      `Detected forbidden DOM mutation inside #chat: ${JSON.stringify(finalPresetCheck.unauthorizedChatMutations)}`,
+      `Detected forbidden DOM mutation inside #chat: ${JSON.stringify(finalV22Check.unauthorizedChatMutations)}`,
     );
 
     assert.deepEqual(pageErrors, [], `Unexpected page errors: ${pageErrors.join('; ')}`);
     assert.deepEqual(consoleErrors, [], `Unexpected console errors: ${consoleErrors.join('; ')}`);
 
     console.log(
-      `[Playwright E2E v2.1 PASS] Mobile 390x844 smoke test green! ` +
-        `v1+v2 flows preserved, Same-Model 3-Preset Blind Arena sent 3 distinct prompts/temps (${presetTemps.join(', ')}), ` +
-        `Megumin warning + Display-Regex note + Mixed-Preset Stitch tip verified, Celia V5.4 adopted on commit, ` +
-        `0 unauthorized #chat mutations.`,
+      `[Playwright E2E v2.2 PASS] Mobile 390x844 smoke test green! ` +
+        `v1+v2+v2.1 flows preserved, .git-less Preset-Auto-Guard auto-healed from GitHub, ` +
+        `1-Tap Sampler Arena sent 3 coupled vibes (${samplerTemps.join(', ')}), Blind Mode masked/revealed recipes, ` +
+        `Apply Samplers updated oai_settings, ⬆ Self-Update verified, 0 unauthorized #chat mutations.`,
     );
   } finally {
     await browser.close();

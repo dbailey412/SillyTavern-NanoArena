@@ -4,7 +4,11 @@ import {
   applyPresetOutputRegexes,
 } from './preset-assembler.js';
 import { runSurgicalRevise } from './revise-runner.js';
-import { saveExtensionSettings } from './settings.js';
+import {
+  SAMPLER_PROFILE_META,
+  applySamplersToActiveSettings,
+} from './sampler-spice.js';
+import { normalizeSamplerSpiceMode, saveExtensionSettings } from './settings.js';
 import { buildDonorsFromArenaRun, createStitchSession } from './stitch-engine.js';
 import { mountStitchWorkspace } from './stitch-ui.js';
 
@@ -38,15 +42,21 @@ export function formatRpHtml(rawText) {
 
 /**
  * Compute visible candidate display header respecting Blind Taste-Test Mode.
- * In Blind Mode, BOTH model name AND preset name are masked until revealed or picked!
+ * In Blind Mode, model name, preset name, AND sampler recipe/profile labels are ALL
+ * masked until revealed or picked!
  */
 export function getCandidateDisplayMeta(cand, isBlindMasked) {
   if (isBlindMasked) {
+    const hasSampler = Boolean(cand?.samplerSummary || cand?.samplerProfile);
     return {
       title: `Candidate ${cand.letter}`,
-      subtitle: 'Blind Taste-Test · Model & preset hidden',
+      subtitle: hasSampler
+        ? 'Blind Taste-Test · Model, preset & samplers hidden'
+        : 'Blind Taste-Test · Model & preset hidden',
       tierBadge: '<span class="sna-badge sna-badge-muted">🙈 Blind</span>',
       presetBadge: '',
+      profileBadge: '',
+      samplerBadge: '',
     };
   }
 
@@ -66,11 +76,22 @@ export function getCandidateDisplayMeta(cand, isBlindMasked) {
     ? `<span class="sna-badge sna-badge-preset${cand.companionWarning ? ' sna-badge-warn' : ''}" data-sna-role="candidate-preset-badge"${warnTitle}>Preset: ${escapeHtml(effectivePreset)}${warnSuffix}</span>`
     : '';
 
+  const profileInfo = cand.samplerProfile ? SAMPLER_PROFILE_META[cand.samplerProfile] : null;
+  const profileBadge = profileInfo
+    ? `<span class="sna-badge sna-badge-sampler-profile" data-sna-role="candidate-profile-badge" title="${escapeHtml(profileInfo.label)}">${escapeHtml(profileInfo.badge)}</span>`
+    : '';
+
+  const samplerBadge = cand.samplerSummary
+    ? `<span class="sna-badge sna-badge-sampler" data-sna-role="candidate-sampler-badge" title="Coupled sampler recipe for this roll">🎲 ${escapeHtml(cand.samplerSummary)}</span>`
+    : '';
+
   return {
     title: cand.modelName || cand.modelId,
     subtitle: cand.modelId,
     tierBadge,
     presetBadge,
+    profileBadge,
+    samplerBadge,
   };
 }
 
@@ -169,6 +190,18 @@ export function createArenaDrawerController({
     });
 
     drawerEl.addEventListener('change', (event) => {
+      const spiceSel = event.target.closest('select[data-sna-arena-select="samplerSpiceMode"]');
+      if (spiceSel) {
+        const { settings, context } = getState();
+        settings.samplerSpiceMode = normalizeSamplerSpiceMode(spiceSel.value);
+        saveExtensionSettings(context);
+        showToast(
+          settings.samplerSpiceMode === 'off'
+            ? '🎲 Sampler Spice set to Off for future runs.'
+            : `🎲 Sampler Spice set to ${settings.samplerSpiceMode === 'subtle' ? 'Subtle (±10%)' : 'Wildcard (Coupled Safe-Band)'} for next run.`,
+        );
+        return;
+      }
       const toggle = event.target.closest('input[data-sna-arena-toggle]');
       if (!toggle) return;
       const { settings, context } = getState();
@@ -466,6 +499,23 @@ export function createArenaDrawerController({
       render();
       return;
     }
+    if (action === 'apply-samplers') {
+      const candId = btn.dataset.snaCandId;
+      const cand = currentRun.candidates.find((c) => c.id === candId);
+      if (!cand || !cand.samplerOverrides || Object.keys(cand.samplerOverrides).length === 0) return;
+      const { context: ctx, openaiMod } = getState();
+      const res = applySamplersToActiveSettings(cand.samplerOverrides, {
+        context: ctx,
+        openaiMod,
+        doc,
+      });
+      if (res.applied) {
+        showToast(`🎛 Applied samplers to active settings: ${cand.samplerSummary || res.summary}`);
+      } else {
+        showToast('No sampler overrides available to apply.');
+      }
+      return;
+    }
     if (action === 'pick') {
       if (picking) return;
       const candId = btn.dataset.snaCandId;
@@ -563,13 +613,36 @@ export function createArenaDrawerController({
             ? '<span class="sna-chip">🎭 Blind Preset Test</span>'
             : '<span class="sna-chip">🎭 Preset Arena</span>'
           : '';
+      const samplerHeaderPill = currentRun.hasSamplerSpice
+        ? isBlindMasked
+          ? '<span class="sna-chip">🎲 Blind Sampler Test</span>'
+          : currentRun.hasSamplerProfiles
+            ? '<span class="sna-chip">🎲 Sampler Arena</span>'
+            : '<span class="sna-chip">🎲 Spice On</span>'
+        : '';
+      const rerollPill = currentRun.isReroll
+        ? '<span class="sna-chip" data-sna-role="reroll-pill" title="Empty chat bar: rerolling the latest AI reply as new swipes">🔄 Reroll</span>'
+        : '';
+      const curSpice = normalizeSamplerSpiceMode(settings.samplerSpiceMode);
       headerSlot.innerHTML = `
         <div class="sna-arena-header-left">
           <strong class="sna-arena-heading">⚔️ Parallel Arena</strong>
           <span class="sna-arena-progress">${doneCount}/${currentRun.candidates.length} ready</span>
+          ${rerollPill}
           ${presetHeaderPill}
+          ${samplerHeaderPill}
         </div>
         <div class="sna-arena-header-actions">
+          <select
+            class="sna-select-compact sna-spice-select"
+            data-sna-arena-select="samplerSpiceMode"
+            title="Sampler Spice mode for next Arena run"
+            aria-label="Sampler Spice mode"
+          >
+            <option value="off" ${curSpice === 'off' ? 'selected' : ''}>🎲 Spice: Off</option>
+            <option value="subtle" ${curSpice === 'subtle' ? 'selected' : ''}>🎲 Subtle (±10%)</option>
+            <option value="wildcard" ${curSpice === 'wildcard' ? 'selected' : ''}>🎲 Wildcard</option>
+          </select>
           ${
             canStitch
               ? `<button type="button" class="sna-btn sna-btn-sm ${stitchModeActive ? 'sna-btn-primary' : 'sna-btn-accent'}" data-sna-arena-action="open-stitch-tab">${stitchModeActive ? '← Cards' : '🧬 Stitch'}</button>`
@@ -611,11 +684,17 @@ export function createArenaDrawerController({
                 : cand.status === 'aborted'
                   ? '■'
                   : '⚠';
+          const profileShort =
+            cand.samplerProfile && SAMPLER_PROFILE_META[cand.samplerProfile]
+              ? SAMPLER_PROFILE_META[cand.samplerProfile].shortLabel
+              : '';
           const shortLabel = isBlindMasked
             ? `${statusDot} ${cand.letter}`
-            : currentRun.hasMixedPresets && cand.effectivePresetName
-              ? `${statusDot} ${cand.letter}: ${cand.effectivePresetName.slice(0, 14)}`
-              : `${statusDot} ${cand.letter}: ${meta.title.slice(0, 14)}`;
+            : currentRun.hasSamplerProfiles && profileShort
+              ? `${statusDot} ${cand.letter}: ${profileShort}`
+              : currentRun.hasMixedPresets && cand.effectivePresetName
+                ? `${statusDot} ${cand.letter}: ${cand.effectivePresetName.slice(0, 14)}`
+                : `${statusDot} ${cand.letter}: ${meta.title.slice(0, 14)}`;
           const isActive = !stitchModeActive && idx === activeCardIndex;
           return `
             <button
@@ -779,6 +858,8 @@ export function createArenaDrawerController({
                 <div class="sna-card-badges">
                   ${meta.tierBadge}
                   ${meta.presetBadge}
+                  ${meta.profileBadge}
+                  ${meta.samplerBadge}
                   <span class="sna-chip" data-sna-timer="${escapeHtml(cand.id)}">${elapsedStr}</span>
                   <span class="sna-chip" data-sna-wordcount="${escapeHtml(cand.id)}">${cand.wordCount}w</span>
                 </div>
@@ -798,6 +879,14 @@ export function createArenaDrawerController({
                       <div class="sna-card-footer-row">
                         <button type="button" class="sna-btn sna-btn-primary sna-card-pick-btn" data-sna-arena-action="pick" data-sna-cand-id="${escapeHtml(cand.id)}" ${canPick && !rst.streaming ? '' : 'disabled'}>✓ Choose</button>
                         <button type="button" class="sna-btn sna-btn-sm ${rst.open ? 'sna-btn-accent' : ''}" data-sna-arena-action="revise-toggle" data-sna-cand-id="${escapeHtml(cand.id)}" ${canPick ? '' : 'disabled'}>✏️ Revise</button>
+                        ${
+                          canPick &&
+                          !isBlindMasked &&
+                          cand.samplerOverrides &&
+                          Object.keys(cand.samplerOverrides).length > 0
+                            ? `<button type="button" class="sna-btn sna-btn-sm sna-btn-ghost" data-sna-arena-action="apply-samplers" data-sna-cand-id="${escapeHtml(cand.id)}" title="Apply Samplers to Active Settings">🎛 Apply Samplers</button>`
+                            : ''
+                        }
                         ${
                           hasOriginal
                             ? `<button type="button" class="sna-btn sna-btn-sm sna-btn-ghost" data-sna-arena-action="revise-revert" data-sna-cand-id="${escapeHtml(cand.id)}" title="Toggle between original and revised version">${cand.isShowingRevised ? '↩ Original' : '↪ Revised'}</button>`

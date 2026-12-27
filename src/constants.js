@@ -1,5 +1,6 @@
 export const EXTENSION_NAME = 'nano_arena';
 export const EXTENSION_DISPLAY_NAME = 'NanoGPT Curator & Arena';
+export const EXTENSION_VERSION = '2.2.0';
 
 export const NANOGPT_SUB_URL = 'https://nano-gpt.com/api/subscription/v1/models';
 export const NANOGPT_DETAILED_URL = 'https://nano-gpt.com/api/v1/models?detailed=true';
@@ -58,6 +59,10 @@ export const DEFAULT_SETTINGS = Object.freeze({
   expandModelMode: 'sub_helper', // 'active' | 'sub_helper'
   // v2.1.0 additions
   autoAdoptWinningPreset: true,
+  // v2.2.0 additions
+  samplerSpiceMode: 'off', // 'off' | 'subtle' | 'wildcard'
+  autoHealPresetAutoGuard: true,
+  presetAutoGuardGitHealed: false,
 });
 
 export const CANDIDATE_LETTERS = ['A', 'B', 'C', 'D'];

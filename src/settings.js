@@ -16,6 +16,21 @@ function uniqueStrings(arr) {
   return [...new Set(arr.filter((item) => typeof item === 'string' && item.trim().length > 0))];
 }
 
+export const VALID_SAMPLER_PROFILES = new Set(['grounded', 'balanced', 'expressive']);
+export const VALID_SAMPLER_SPICE_MODES = new Set(['off', 'subtle', 'wildcard']);
+
+export function normalizeSamplerProfile(profile) {
+  if (typeof profile !== 'string') return null;
+  const clean = profile.trim().toLowerCase();
+  return VALID_SAMPLER_PROFILES.has(clean) ? clean : null;
+}
+
+export function normalizeSamplerSpiceMode(mode) {
+  if (typeof mode !== 'string') return 'off';
+  const clean = mode.trim().toLowerCase();
+  return VALID_SAMPLER_SPICE_MODES.has(clean) ? clean : 'off';
+}
+
 export function normalizePresetName(presetName) {
   if (typeof presetName !== 'string') return null;
   const trimmed = presetName.trim();
@@ -28,17 +43,22 @@ export function resolveEffectivePresetName(presetName, activePresetName = null) 
   return normalizePresetName(activePresetName) || '';
 }
 
-function makeSlotPairKey(modelId, presetName, activePresetName = null) {
+function makeSlotPairKey(modelId, presetName, activePresetName = null, samplerProfile = null) {
   const effective = resolveEffectivePresetName(presetName, activePresetName);
-  return `${modelId}::${effective}`;
+  const profile = normalizeSamplerProfile(samplerProfile) || '';
+  return `${modelId}::${effective}::${profile}`;
 }
 
 /**
  * Normalize & deduplicate Arena slots. Allows the SAME `modelId` across multiple
- * slots whenever their effective `presetName` differs (Preset Arena mode), and
- * only deduplicates exact `(modelId, effectivePresetName)` pairs.
+ * slots whenever their effective `presetName` OR `samplerProfile` differs, OR when
+ * `allowDuplicatePairs` is enabled (e.g. `🎲 Sampler Spice` active!).
  */
-export function dedupeArenaSlots(rawSlots, activePresetName = null) {
+export function dedupeArenaSlots(
+  rawSlots,
+  activePresetName = null,
+  { allowDuplicatePairs = false } = {},
+) {
   if (!Array.isArray(rawSlots)) return [];
   const seenPairs = new Set();
   const seenIds = new Set();
@@ -48,34 +68,44 @@ export function dedupeArenaSlots(rawSlots, activePresetName = null) {
     const item = rawSlots[i];
     let modelId = '';
     let presetName = null;
+    let samplerProfile = null;
     let id = '';
 
     if (typeof item === 'string') {
       modelId = item.trim();
       presetName = null;
+      samplerProfile = null;
       id = `slot-${i}`;
     } else if (item && typeof item === 'object') {
       modelId = typeof item.modelId === 'string' ? item.modelId.trim() : '';
       presetName = normalizePresetName(item.presetName);
+      samplerProfile = normalizeSamplerProfile(item.samplerProfile);
       id = typeof item.id === 'string' && item.id.trim() ? item.id.trim() : `slot-${i}`;
     }
 
     if (!modelId) continue;
 
-    const pairKey = makeSlotPairKey(modelId, presetName, activePresetName);
-    if (seenPairs.has(pairKey)) continue;
-    seenPairs.add(pairKey);
+    if (!allowDuplicatePairs) {
+      const pairKey = makeSlotPairKey(modelId, presetName, activePresetName, samplerProfile);
+      if (seenPairs.has(pairKey)) continue;
+      seenPairs.add(pairKey);
+    }
 
     while (seenIds.has(id)) {
       id = makeSlotId('slot');
     }
     seenIds.add(id);
 
-    out.push({
+    const slotObj = {
       id,
       modelId,
       presetName,
-    });
+    };
+    if (samplerProfile) {
+      slotObj.samplerProfile = samplerProfile;
+    }
+
+    out.push(slotObj);
 
     if (out.length >= MAX_ARENA_MODELS) break;
   }
@@ -135,6 +165,7 @@ function normalizePresets(presets) {
     const normalizedSlots = dedupeArenaSlots(rawSlots).map((s) => ({
       modelId: s.modelId,
       presetName: s.presetName,
+      ...(s.samplerProfile ? { samplerProfile: s.samplerProfile } : {}),
     }));
 
     out.push({
@@ -204,12 +235,16 @@ export function normalizeSettings(raw) {
     : presets[0].id;
 
   // Migrate seamlessly from legacy `arenaModels` when `arenaSlots` is absent/empty
+  const samplerSpiceMode = normalizeSamplerSpiceMode(src.samplerSpiceMode);
+  const allowDuplicatePairs = samplerSpiceMode !== 'off';
   let arenaSlots = [];
   if (Array.isArray(src.arenaSlots) && src.arenaSlots.length > 0) {
-    arenaSlots = dedupeArenaSlots(src.arenaSlots);
+    arenaSlots = dedupeArenaSlots(src.arenaSlots, null, { allowDuplicatePairs });
   } else if (Array.isArray(src.arenaModels) && src.arenaModels.length > 0) {
     arenaSlots = dedupeArenaSlots(
       src.arenaModels.map((m, idx) => ({ id: `slot-${idx}`, modelId: m, presetName: null })),
+      null,
+      { allowDuplicatePairs },
     );
   }
 
@@ -280,6 +315,15 @@ export function normalizeSettings(raw) {
       typeof src.autoAdoptWinningPreset === 'boolean'
         ? src.autoAdoptWinningPreset
         : DEFAULT_SETTINGS.autoAdoptWinningPreset,
+    samplerSpiceMode,
+    autoHealPresetAutoGuard:
+      typeof src.autoHealPresetAutoGuard === 'boolean'
+        ? src.autoHealPresetAutoGuard
+        : DEFAULT_SETTINGS.autoHealPresetAutoGuard,
+    presetAutoGuardGitHealed:
+      typeof src.presetAutoGuardGitHealed === 'boolean'
+        ? src.presetAutoGuardGitHealed
+        : DEFAULT_SETTINGS.presetAutoGuardGitHealed,
   };
 }
 
@@ -326,7 +370,13 @@ export function toggleHidden(settings, modelId) {
 
 export function addArenaSlot(
   settings,
-  { modelId, presetName = null, activePresetName = null, availablePresets = [] } = {},
+  {
+    modelId,
+    presetName = null,
+    samplerProfile = null,
+    activePresetName = null,
+    availablePresets = [],
+  } = {},
 ) {
   const cleanModel = typeof modelId === 'string' ? modelId.trim() : '';
   if (!cleanModel) return { added: false, reason: 'invalid' };
@@ -335,19 +385,26 @@ export function addArenaSlot(
     return { added: false, reason: 'full' };
   }
 
+  const allowDuplicates = normalizeSamplerSpiceMode(settings?.samplerSpiceMode) !== 'off';
+  const cleanProfile = normalizeSamplerProfile(samplerProfile);
   let chosenPreset = normalizePresetName(presetName);
-  let targetKey = makeSlotPairKey(cleanModel, chosenPreset, activePresetName);
+  let targetKey = makeSlotPairKey(cleanModel, chosenPreset, activePresetName, cleanProfile);
   const existingKeys = new Set(
-    slots.map((s) => makeSlotPairKey(s.modelId, s.presetName, activePresetName)),
+    slots.map((s) => makeSlotPairKey(s.modelId, s.presetName, activePresetName, s.samplerProfile)),
   );
 
   // If the requested pair is a duplicate and caller provided availablePresets (e.g. "+ Same Model"),
   // auto-pick the first unused preset so the new slot is immediately ready to compare!
-  if (existingKeys.has(targetKey) && Array.isArray(availablePresets) && availablePresets.length > 0) {
+  if (
+    !allowDuplicates &&
+    existingKeys.has(targetKey) &&
+    Array.isArray(availablePresets) &&
+    availablePresets.length > 0
+  ) {
     for (const candidatePreset of availablePresets) {
       const norm = normalizePresetName(candidatePreset);
       if (!norm) continue;
-      const candKey = makeSlotPairKey(cleanModel, norm, activePresetName);
+      const candKey = makeSlotPairKey(cleanModel, norm, activePresetName, cleanProfile);
       if (!existingKeys.has(candKey)) {
         chosenPreset = norm;
         targetKey = candKey;
@@ -356,7 +413,7 @@ export function addArenaSlot(
     }
   }
 
-  if (existingKeys.has(targetKey)) {
+  if (!allowDuplicates && existingKeys.has(targetKey)) {
     return { added: false, reason: 'duplicate' };
   }
 
@@ -364,6 +421,7 @@ export function addArenaSlot(
     id: makeSlotId('slot'),
     modelId: cleanModel,
     presetName: chosenPreset,
+    ...(cleanProfile ? { samplerProfile: cleanProfile } : {}),
   };
   settings.arenaSlots = [...slots, slot];
   syncArenaModelsFromSlots(settings);
@@ -390,14 +448,24 @@ export function updateArenaSlotPreset(settings, slotId, presetName, activePreset
   const target = slots.find((s) => s.id === slotId);
   if (!target) return { updated: false, reason: 'not_found' };
 
+  const allowDuplicates = normalizeSamplerSpiceMode(settings?.samplerSpiceMode) !== 'off';
   const normalized = normalizePresetName(presetName);
   const effectiveNew =
     normalized && activePresetName && normalized === activePresetName ? null : normalized;
-  const nextKey = makeSlotPairKey(target.modelId, effectiveNew, activePresetName);
-
-  const duplicate = slots.some(
-    (s) => s.id !== slotId && makeSlotPairKey(s.modelId, s.presetName, activePresetName) === nextKey,
+  const nextKey = makeSlotPairKey(
+    target.modelId,
+    effectiveNew,
+    activePresetName,
+    target.samplerProfile,
   );
+
+  const duplicate =
+    !allowDuplicates &&
+    slots.some(
+      (s) =>
+        s.id !== slotId &&
+        makeSlotPairKey(s.modelId, s.presetName, activePresetName, s.samplerProfile) === nextKey,
+    );
   if (duplicate) {
     return { updated: false, reason: 'duplicate' };
   }
@@ -407,8 +475,12 @@ export function updateArenaSlotPreset(settings, slotId, presetName, activePreset
   return { updated: true, slot: target };
 }
 
-export function setArenaSlots(settings, rawSlots, activePresetName = null) {
-  settings.arenaSlots = dedupeArenaSlots(rawSlots, activePresetName);
+export function setArenaSlots(settings, rawSlots, activePresetName = null, options = {}) {
+  const allowDuplicatePairs =
+    typeof options.allowDuplicatePairs === 'boolean'
+      ? options.allowDuplicatePairs
+      : normalizeSamplerSpiceMode(settings?.samplerSpiceMode) !== 'off';
+  settings.arenaSlots = dedupeArenaSlots(rawSlots, activePresetName, { allowDuplicatePairs });
   syncArenaModelsFromSlots(settings);
   return settings.arenaSlots;
 }
@@ -429,9 +501,11 @@ export function toggleArenaModel(settings, modelId, activePresetName = null) {
 export function saveArenaPreset(settings, name, slotsOrModels = settings.arenaSlots) {
   const trimmed = String(name || '').trim();
   if (!trimmed) return null;
-  const cleanSlots = dedupeArenaSlots(slotsOrModels).map((s) => ({
+  const allowDuplicatePairs = normalizeSamplerSpiceMode(settings?.samplerSpiceMode) !== 'off';
+  const cleanSlots = dedupeArenaSlots(slotsOrModels, null, { allowDuplicatePairs }).map((s) => ({
     modelId: s.modelId,
     presetName: s.presetName,
+    ...(s.samplerProfile ? { samplerProfile: s.samplerProfile } : {}),
   }));
   const cleanModels = cleanSlots.map((s) => s.modelId);
 
@@ -470,6 +544,7 @@ export function applyArenaPreset(settings, presetId, activePresetName = null) {
       id: `slot-${idx}`,
       modelId: s.modelId,
       presetName: s.presetName ?? null,
+      ...(s.samplerProfile ? { samplerProfile: s.samplerProfile } : {}),
     })),
     activePresetName,
   );

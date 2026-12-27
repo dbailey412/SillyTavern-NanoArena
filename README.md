@@ -1,4 +1,4 @@
-# SillyTavern-NanoArena v2.1.0 (`NanoGPT Curator & Arena`)
+# SillyTavern-NanoArena v2.2.0 (`NanoGPT Curator & Arena`)
 
 Zero-build-step client-side extension for **SillyTavern** and **TauriTavern (v2.5.1+ Android/Desktop)** combining:
 
@@ -37,7 +37,20 @@ Zero-build-step client-side extension for **SillyTavern** and **TauriTavern (v2.
      - **`✈️ Silent` (Silent Send)**: submits your user message without triggering AI generation.
      - Quick access chips for **`✏️ Revise`** and **`🧬 Stitch`**.
 
-6. **Automatic One-Time Legacy `GuidedGenerations-Extension` Cleanup (v2.0.0)**
+6. **Model-Aware Coupled Sampler Spice & 1-Tap `🎲 Sampler Arena` (v2.2.0)**
+   - Inspects both model family and NanoGPT's live `supported_parameters` / `sampling_parameters` catalog metadata to classify every model into a safe regime:
+     - **`claude`**: varies `temperature` only (`[0.65, 1.0]`), strictly omitting `top_p` and unsupported penalties so Anthropic never throws a `400` conflict.
+     - **`openai_reasoning`** (`o1` / `o3` / `o4` / `gpt-5` non-`chat-latest` or `reasoning_effort`-only catalog models): varies `reasoning_effort` (`low` | `medium` | `high`) and omits `temperature` / `top_p`.
+     - **`thinking`** (`:thinking` variants): clamps `temperature` to `[0.65, 0.95]` with light `presence_penalty` (`[0.00, 0.20]`).
+     - **`open_rp`** (`DeepSeek V4`, `GLM 5.x`, `Kimi`, `Qwen`, `Gemma`, `Llama`, `Mistral`, `MiniMax`, `Grok`): applies **Inverse Tail-Coupling** (Anti-Word-Soup math) where hotter temperatures automatically raise `min_p` (`[0.02, 0.12]`) and trim `top_p` (`[0.86, 0.98]`), with gentle `presence_penalty` / `frequency_penalty` and `repetition_penalty` strictly capped at `[1.00, 1.06]`.
+   - **Global `🎲 Spice` Selector** (`Off` | `Subtle (±10%)` | `Wildcard (Coupled Safe-Band)`) inside the Curator Lineup bar, Arena Drawer header, and Extension Settings.
+   - **1-Tap `🎲 Sampler Arena (3 Coupled Vibes)`**: populates 3 distinct slots on the active model + active preset (`❄️ Grounded / Crisp`, `⚖️ Preset Baseline`, `🔥 Expressive / Coupled-Hot`), masks sampler recipes & profile labels in Blind Mode until revealed/picked, persists `sampler_summary` + `sampler_overrides` in `swipe_info[i].extra` and `message.extra`, and adds a 1-tap **`🎛 Apply Samplers`** button on revealed cards to copy winning samplers directly into active `oai_settings`.
+
+7. **Built-In 1-Tap `⬆ Self-Update` & Automatic `Preset-Auto-Guard` Git Source Healer (v2.2.0)**
+   - Adds a compact **`⬆ Update`** button directly inside the Curator Modal header and **`⬆ Check for NanoArena Update`** (`v2.2.0`) inside Extension Settings, calling `/api/extensions/discover` + `/api/extensions/update` with automatic `third-party/` name fallback and auto-reload when a newer commit is pulled.
+   - Automatically detects zip-imported `.git`-less `Preset-Auto-Guard` once on startup via `/api/extensions/version`, cleanly reinstalls it from `https://github.com/dbailey412/Preset-Auto-Guard` (preserving 100% of `extensionSettings.PresetAutoGuard`), and provides a manual **`🔧 Repair Preset-Auto-Guard Git Link`** button in Settings so TauriTavern's `Update all` runs error-free.
+
+8. **Automatic One-Time Legacy `GuidedGenerations-Extension` Cleanup (v2.0.0)**
    - Automatically detects and removes legacy `GuidedGenerations-Extension` on startup via `/api/extensions/discover` + `/api/extensions/delete`, disables it in `disabledExtensions`, hides any already-rendered `#gg_*` / `.gg-*` controls, and provides a manual button in Extension Settings.
 
 ## Installation (1-Tap Git URL)
@@ -57,5 +70,5 @@ npm install
 npm test
 ```
 
-- `npm run test:unit` — Live NanoGPT API schema verification + unit tests for catalog classification, smart filters, Auto-PAYG guard, SSE/JSON streaming, blind masking, per-slot preset pairing & headless prompt/sampler compilation, scoped regexes, auto-adopt preset, contextual disclaimers, Stitch engine, Surgical Revise (`$0` Sub Helper routing), Director Note steering, and legacy GuidedGenerations cleanup.
-- `npm run test:e2e` — Headless Playwright mobile-viewport (`390×844`) smoke test verifying `#chat` virtualization safety, automatic GuidedGenerations removal, Curator syncing, Steering Bar (`🎬 Note`, `✍️ Expand` + `↩ Restore`, `✈️ Silent`), 3-model concurrent Arena + `🧬 Stitch` tab commit, `$0` Sub Helper `✏️ Revise` swipe persistence, and Same-Model 3-Preset Blind Arena (`Celia V5.4` vs `Freaky Frankenstein 5.8` vs `DEUS EX MACHINA V5.0`) with Megumin warning, display-regex note, mixed-preset Stitch tip, scoped regex preview, and winning preset auto-adoption.
+- `npm run test:unit` — Live NanoGPT API schema verification + unit tests for catalog classification (including `supported_parameters` / `sampling_parameters`), smart filters, Auto-PAYG guard, SSE/JSON streaming, blind masking, per-slot preset pairing & headless prompt/sampler compilation, scoped regexes, auto-adopt preset, contextual disclaimers, Model-Aware Coupled Sampler Spice math across all 4 regimes, 1-Tap Sampler Arena + Apply Winning Samplers, 1-Tap Self-Update, Preset-Auto-Guard Git Healer, Stitch engine, Surgical Revise (`$0` Sub Helper routing), Director Note steering, and legacy GuidedGenerations cleanup.
+- `npm run test:e2e` — Headless Playwright mobile-viewport (`390×844`) smoke test verifying `#chat` virtualization safety, automatic GuidedGenerations removal, automatic `.git`-less Preset-Auto-Guard GitHub healing, Curator syncing, Steering Bar (`🎬 Note`, `✍️ Expand` + `↩ Restore`, `✈️ Silent`), 3-model concurrent Arena + `🧬 Stitch` tab commit, `$0` Sub Helper `✏️ Revise` swipe persistence, Same-Model 3-Preset Blind Arena (`Celia V5.4` vs `Freaky Frankenstein 5.8` vs `DEUS EX MACHINA V5.0`) with Megumin warning, display-regex note, mixed-preset Stitch tip, scoped regex preview, winning preset auto-adoption, 1-Tap `⬆ Update`, and 1-Tap `🎲 Sampler Arena` Blind Mode -> Reveal -> `🎛 Apply Samplers` -> Pick.

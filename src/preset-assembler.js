@@ -18,6 +18,97 @@ export const STITCH_MIXED_FORMAT_TIP_TEXT =
 
 const HUD_TAG_RE = /<(details|summary|status|tracker|hud|stats|inventory|thought|thinking|ooc)\b/i;
 
+const VALID_MESSAGE_ROLES = new Set(['system', 'user', 'assistant', 'tool', 'developer']);
+
+/**
+ * Unwrap tuple/envelope return shapes (such as TauriTavern's `[chat, counts, toolData, assembly]`
+ * from `prepareOpenAIMessages`) and guarantee every element is a valid `{ role, content }` object.
+ */
+export function sanitizeOpenAiMessages(raw) {
+  let candidate = raw;
+  if (candidate && !Array.isArray(candidate) && typeof candidate === 'object') {
+    if (Array.isArray(candidate.messages)) candidate = candidate.messages;
+    else if (Array.isArray(candidate.chat)) candidate = candidate.chat;
+  }
+  if (
+    Array.isArray(candidate) &&
+    candidate.length > 0 &&
+    Array.isArray(candidate[0]) &&
+    (candidate.length === 1 || !candidate[1] || typeof candidate[1]?.role !== 'string')
+  ) {
+    candidate = candidate[0];
+  }
+  if (!Array.isArray(candidate)) return [];
+
+  const cleaned = [];
+  for (const item of candidate) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const rawRole = typeof item.role === 'string' ? item.role.trim().toLowerCase() : '';
+    if (!VALID_MESSAGE_ROLES.has(rawRole)) continue;
+
+    let content = item.content;
+    if (typeof content === 'string') {
+      if (!content.trim() && !item.tool_calls) continue;
+    } else if (Array.isArray(content)) {
+      if (content.length === 0) continue;
+    } else if (typeof item.mes === 'string' && item.mes.trim()) {
+      content = item.mes;
+    } else if (content === null || content === undefined) {
+      if (!item.tool_calls) continue;
+      content = '';
+    } else {
+      content = String(content);
+      if (!content.trim()) continue;
+    }
+
+    const msg = { role: rawRole, content };
+    if (typeof item.name === 'string' && item.name.trim()) {
+      msg.name = item.name.trim();
+    }
+    cleaned.push(msg);
+  }
+  return cleaned;
+}
+
+/**
+ * Resolve the text of the trailing non-system assistant message in `context.chat` when rerolling.
+ */
+export function getTrailingAssistantChatText(context) {
+  const chat = Array.isArray(context?.chat) ? context.chat : [];
+  const nonSystem = chat.filter(
+    (m) => m && !m.is_system && typeof m.mes === 'string' && m.mes.trim().length > 0,
+  );
+  if (nonSystem.length < 2) return '';
+  const last = nonSystem[nonSystem.length - 1];
+  if (last.is_user) return '';
+  return last.mes.trim();
+}
+
+/**
+ * Strip at most one trailing assistant chat reply matching `trailingReplyText` from assembled
+ * OpenAI messages while keeping any preset assistant prefill / post-history prompts intact.
+ */
+export function stripTrailingAssistantReply(messages, trailingReplyText, charName = '') {
+  if (!Array.isArray(messages) || messages.length < 2) return messages;
+  const target = String(trailingReplyText || '').trim();
+  if (!target) return messages;
+
+  const prefixed = charName ? `${String(charName).trim()}: ${target}` : '';
+  const clone = structuredClone(messages);
+  for (let i = clone.length - 1; i >= 0; i--) {
+    const msg = clone[i];
+    if (msg?.role !== 'assistant' || typeof msg.content !== 'string') continue;
+    const trimmed = msg.content.trim();
+    if (trimmed === target || (prefixed && trimmed === prefixed)) {
+      if (clone.length > 1) {
+        clone.splice(i, 1);
+      }
+      return clone;
+    }
+  }
+  return clone;
+}
+
 /**
  * Discover all available Chat Completion presets from `openaiMod.openai_setting_names`
  * plus DOM fallback `#settings_preset_openai option` so all installed presets are listed.
@@ -128,19 +219,36 @@ function extractActiveCharacterFields(context) {
   };
 }
 
-function extractChatHistoryMessages(context, baselineMessages = []) {
+function extractChatHistoryMessages(context, baselineMessages = [], { excludeLastAssistant = false } = {}) {
   const chat = Array.isArray(context?.chat) ? context.chat : [];
-  const fromChat = chat
-    .filter((m) => m && !m.is_system && typeof m.mes === 'string' && m.mes.trim().length > 0)
-    .map((m) => ({
-      role: m.is_user ? 'user' : 'assistant',
-      content: m.mes,
-    }));
+  const nonSystem = chat.filter(
+    (m) => m && !m.is_system && typeof m.mes === 'string' && m.mes.trim().length > 0,
+  );
+  const effectiveChat =
+    excludeLastAssistant &&
+    nonSystem.length >= 2 &&
+    !nonSystem[nonSystem.length - 1].is_user
+      ? nonSystem.slice(0, -1)
+      : nonSystem;
+
+  const fromChat = effectiveChat.map((m) => ({
+    role: m.is_user ? 'user' : 'assistant',
+    content: m.mes,
+  }));
   if (fromChat.length > 0) return fromChat;
 
-  return (Array.isArray(baselineMessages) ? baselineMessages : [])
+  const fromBaseline = (Array.isArray(baselineMessages) ? baselineMessages : [])
     .filter((m) => m && (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string')
     .map((m) => ({ role: m.role, content: m.content }));
+
+  if (
+    excludeLastAssistant &&
+    fromBaseline.length >= 2 &&
+    fromBaseline[fromBaseline.length - 1].role === 'assistant'
+  ) {
+    return fromBaseline.slice(0, -1);
+  }
+  return fromBaseline;
 }
 
 function selectPromptOrderList(presetObj, context) {
@@ -176,6 +284,7 @@ export function assembleMessagesFromPresetObject({
   directorNote = '',
   directorNoteRole = 'system',
   directorNoteDepth = 0,
+  excludeLastAssistant = false,
 } = {}) {
   if (!presetObj || typeof presetObj !== 'object') {
     const fallback = structuredClone(Array.isArray(baselineMessages) ? baselineMessages : []);
@@ -202,7 +311,7 @@ export function assembleMessagesFromPresetObject({
     : promptsArr.filter((p) => p && p.enabled !== false && p.identifier).map((p) => p.identifier);
 
   const fields = extractActiveCharacterFields(context);
-  const chatHistory = extractChatHistoryMessages(context, baselineMessages);
+  const chatHistory = extractChatHistoryMessages(context, baselineMessages, { excludeLastAssistant });
   const extPrompts = context?.extensionPrompts || {};
 
   const beforeChat = [];
@@ -307,6 +416,8 @@ export async function compileSlotGenerationRequest({
   directorNote = '',
   directorNoteRole = 'system',
   directorNoteDepth = 0,
+  generationType = 'normal',
+  excludeLastAssistant = false,
 }) {
   const activePresetName = getActivePresetName(context, openaiMod, doc);
   const requestedPreset = normalizePresetName(slot?.presetName);
@@ -358,10 +469,12 @@ export async function compileSlotGenerationRequest({
           name2: context?.name2 || 'Assistant',
           charDescription: fields.description,
           charPersonality: fields.personality,
+          scenario: fields.scenario,
           Scenario: fields.scenario,
           mesExample: fields.mesExample,
+          messageExamples: fields.mesExample ? [fields.mesExample] : [],
           extensionPrompts: context?.extensionPrompts || {},
-          type: 'normal',
+          type: generationType,
         };
         const macroContext = {
           name1: context?.name1 || 'User',
@@ -372,23 +485,24 @@ export async function compileSlotGenerationRequest({
         const nativeRes = await openaiMod.assembleOpenAIChatCompletionPrompt({
           settings: slotSettings,
           model: modelId,
-          generationType: 'normal',
+          generationType,
           promptInputs,
           macroContext,
           agentMode: false,
           contextKind: 'chat',
         });
 
-        const extracted = Array.isArray(nativeRes)
-          ? nativeRes
-          : Array.isArray(nativeRes?.messages)
-            ? nativeRes.messages
-            : Array.isArray(nativeRes?.chat)
-              ? nativeRes.chat
-              : null;
-
-        if (extracted && extracted.length > 0) {
-          slotMessages = structuredClone(extracted);
+        const sanitized = sanitizeOpenAiMessages(nativeRes);
+        if (sanitized.length > 0) {
+          slotMessages = structuredClone(sanitized);
+          if (excludeLastAssistant) {
+            const trailingText = getTrailingAssistantChatText(context);
+            slotMessages = stripTrailingAssistantReply(
+              slotMessages,
+              trailingText,
+              context?.name2 || '',
+            );
+          }
           if (directorNote && String(directorNote).trim()) {
             slotMessages = injectDirectorNoteIntoMessages(slotMessages, directorNote, {
               role: directorNoteRole,
@@ -411,10 +525,11 @@ export async function compileSlotGenerationRequest({
         directorNote,
         directorNoteRole,
         directorNoteDepth,
+        excludeLastAssistant,
       });
     }
   } else {
-    slotMessages = structuredClone(Array.isArray(baselineMessages) ? baselineMessages : []);
+    slotMessages = sanitizeOpenAiMessages(baselineMessages);
     if (directorNote && String(directorNote).trim()) {
       slotMessages = injectDirectorNoteIntoMessages(slotMessages, directorNote, {
         role: directorNoteRole,

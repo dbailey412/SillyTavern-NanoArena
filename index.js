@@ -14,6 +14,8 @@ import { createDirectorNoteStore } from './src/director-note.js';
 import { cleanupLegacyGuidedGenerations } from './src/legacy-cleanup.js';
 import { getActivePresetName } from './src/preset-assembler.js';
 import { createReviseSheetController } from './src/revise-ui.js';
+import { applySamplersToActiveSettings, buildSamplerArenaSlots } from './src/sampler-spice.js';
+import { checkAndUpdateNanoArena, healPresetAutoGuardGit } from './src/self-update.js';
 import { createSettingsUiController } from './src/settings-panel.js';
 import { getArenaSlots, getExtensionSettings, saveExtensionSettings } from './src/settings.js';
 import { createSteeringBarController } from './src/steering-bar.js';
@@ -33,6 +35,9 @@ const state = {
   isSyncingSelect: false,
   activeArenaRun: null,
   lastLegacyCleanupResult: null,
+  isCheckingUpdate: false,
+  lastSelfUpdateResult: null,
+  lastPresetAutoGuardHealResult: null,
 };
 
 let toolbarCtrl = null;
@@ -226,6 +231,57 @@ async function handleRemoveLegacyGuidedGenerations(force = false) {
   }
 }
 
+async function handleSelfUpdate(options = {}) {
+  if (state.isCheckingUpdate) return state.lastSelfUpdateResult;
+  state.isCheckingUpdate = true;
+  settingsUiCtrl?.render();
+  if (modalCtrl?.isOpen()) modalCtrl.render();
+
+  try {
+    const res = await checkAndUpdateNanoArena({
+      context: state.context,
+      onToast(msg) {
+        drawerCtrl?.showToast(msg);
+      },
+      ...options,
+    });
+    state.lastSelfUpdateResult = res;
+    return res;
+  } catch (err) {
+    const fallback = { ok: false, error: err?.message || String(err) };
+    state.lastSelfUpdateResult = fallback;
+    drawerCtrl?.showToast(`NanoArena update error: ${fallback.error}`);
+    return fallback;
+  } finally {
+    state.isCheckingUpdate = false;
+    settingsUiCtrl?.render();
+    if (modalCtrl?.isOpen()) modalCtrl.render();
+  }
+}
+
+async function handleHealPresetAutoGuard(force = false) {
+  try {
+    const res = await healPresetAutoGuardGit({
+      context: state.context,
+      settings: state.settings,
+      force,
+      onToast(msg) {
+        drawerCtrl?.showToast(msg);
+      },
+    });
+    state.lastPresetAutoGuardHealResult = res;
+    settingsUiCtrl?.render();
+    return res;
+  } catch (err) {
+    const fallback = { skipped: false, found: false, healed: false, error: err?.message || String(err) };
+    state.lastPresetAutoGuardHealResult = fallback;
+    if (force) {
+      drawerCtrl?.showToast(`Preset-Auto-Guard repair error: ${fallback.error}`);
+    }
+    return fallback;
+  }
+}
+
 function bindHostListeners() {
   const doc = globalThis.document;
   const selectEl = doc?.getElementById?.('model_nanogpt_select');
@@ -355,6 +411,9 @@ export async function initNanoArena() {
     onLaunchArena() {
       handleLaunchArena();
     },
+    onSelfUpdate() {
+      return handleSelfUpdate();
+    },
   });
 
   drawerCtrl = createArenaDrawerController({
@@ -451,6 +510,12 @@ export async function initNanoArena() {
     onRemoveLegacyGuidedGenerations(force) {
       return handleRemoveLegacyGuidedGenerations(force);
     },
+    onSelfUpdate() {
+      return handleSelfUpdate();
+    },
+    onHealPresetAutoGuard(force) {
+      return handleHealPresetAutoGuard(force);
+    },
   });
 
   toolbarCtrl.render();
@@ -472,6 +537,15 @@ export async function initNanoArena() {
     getDirectorNote: () => directorNoteStore?.get() || '',
     setDirectorNote: (val) => directorNoteStore?.set(val),
     removeLegacyGuidedGenerations: (force = true) => handleRemoveLegacyGuidedGenerations(force),
+    checkSelfUpdate: (opts) => handleSelfUpdate(opts),
+    healPresetAutoGuard: (force = true) => handleHealPresetAutoGuard(force),
+    buildSamplerArenaSlots,
+    applySamplersToActiveSettings: (overrides) =>
+      applySamplersToActiveSettings(overrides, {
+        context: state.context,
+        openaiMod: state.openaiMod,
+        doc: globalThis.document,
+      }),
   };
 
   // Automatic one-time legacy GuidedGenerations removal (non-blocking)
@@ -480,6 +554,14 @@ export async function initNanoArena() {
     !state.settings.guidedGenerationsRemoved
   ) {
     void handleRemoveLegacyGuidedGenerations(false);
+  }
+
+  // Automatic one-time Preset-Auto-Guard Git source metadata healer (non-blocking)
+  if (
+    state.settings.autoHealPresetAutoGuard !== false &&
+    !state.settings.presetAutoGuardGitHealed
+  ) {
+    void handleHealPresetAutoGuard(false);
   }
 
   // Load dual NanoGPT catalog asynchronously

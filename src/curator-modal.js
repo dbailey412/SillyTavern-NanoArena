@@ -3,7 +3,7 @@ import {
   filterCatalogModels,
   getHiddenReason,
 } from './catalog.js';
-import { MAX_ARENA_MODELS, MIN_ARENA_MODELS } from './constants.js';
+import { EXTENSION_VERSION, MAX_ARENA_MODELS, MIN_ARENA_MODELS } from './constants.js';
 import { getOaiSettings } from './curator-sync.js';
 import {
   DISPLAY_REGEX_INFO_TEXT,
@@ -11,6 +11,7 @@ import {
   getActivePresetName,
   listAvailablePresets,
 } from './preset-assembler.js';
+import { SAMPLER_PROFILE_META, buildSamplerArenaSlots } from './sampler-spice.js';
 import {
   addArenaSlot,
   applyArenaPreset,
@@ -18,6 +19,7 @@ import {
   getArenaSlots,
   getComboLeaderboardRows,
   getLeaderboardRows,
+  normalizeSamplerSpiceMode,
   removeArenaSlot,
   saveArenaPreset,
   saveExtensionSettings,
@@ -42,6 +44,7 @@ export function createCuratorModalController({
   onSettingsChanged,
   onRefreshCatalog,
   onLaunchArena,
+  onSelfUpdate,
   doc = globalThis.document,
 }) {
   let backdropEl = null;
@@ -69,8 +72,9 @@ export function createCuratorModalController({
       <div class="sna-modal-sheet">
         <header class="sna-modal-header">
           <div class="sna-modal-title-row">
-            <h2 class="sna-modal-title">NanoGPT Curator &amp; Arena</h2>
+            <h2 class="sna-modal-title">NanoGPT Curator &amp; Arena <span class="sna-version-badge">v${EXTENSION_VERSION}</span></h2>
             <div class="sna-modal-header-actions">
+              <button type="button" class="sna-btn sna-btn-ghost" data-sna-modal-action="self-update" data-sna-role="modal-update-btn" title="Check for SillyTavern-NanoArena updates">⬆ Update</button>
               <button type="button" class="sna-btn sna-btn-ghost" data-sna-modal-action="refresh" title="Refresh catalog from NanoGPT">↻ Refresh</button>
               <button type="button" class="sna-btn sna-btn-icon" data-sna-modal-action="close" aria-label="Close Curator">✕</button>
             </div>
@@ -137,6 +141,11 @@ export function createCuratorModalController({
           onSettingsChanged?.();
           renderAll();
         }
+      } else if (target.matches('[data-sna-role="spice-mode-select"]')) {
+        settings.samplerSpiceMode = normalizeSamplerSpiceMode(target.value);
+        saveExtensionSettings(context);
+        onSettingsChanged?.();
+        renderArenaBar();
       } else if (target.matches('[data-sna-role="preset-select"]')) {
         applyArenaPreset(settings, target.value, activePreset);
         saveExtensionSettings(context);
@@ -226,6 +235,22 @@ export function createCuratorModalController({
     }
     if (action === 'refresh') {
       onRefreshCatalog?.();
+      return;
+    }
+    if (action === 'self-update') {
+      onSelfUpdate?.();
+      return;
+    }
+    if (action === 'build-sampler-arena') {
+      const targetModelId =
+        activeModelId || getArenaSlots(settings, activePreset)[0]?.modelId || catalogModels[0]?.id || '';
+      if (!targetModelId) return;
+      const nextSlots = buildSamplerArenaSlots({ modelId: targetModelId, presetName: null });
+      setArenaSlots(settings, nextSlots, activePreset, { allowDuplicatePairs: true });
+      saveExtensionSettings(context);
+      onSettingsChanged?.();
+      presetBuilderOpen = false;
+      renderAll();
       return;
     }
     if (action === 'tab') {
@@ -529,8 +554,24 @@ export function createCuratorModalController({
             data-sna-modal-action="toggle-preset-builder"
             title="Compare 2–4 presets on a single model"
           >🎭 Preset Arena</button>
+          <button
+            type="button"
+            class="sna-btn sna-btn-xs"
+            data-sna-modal-action="build-sampler-arena"
+            title="Populate 3 coupled sampler profiles (Grounded, Baseline, Expressive) on active model &amp; preset"
+          >🎲 Sampler Arena</button>
         </div>
         <div class="sna-arena-bar-controls">
+          <select
+            class="sna-select-compact sna-spice-select"
+            data-sna-role="spice-mode-select"
+            aria-label="Sampler Spice mode"
+            title="Model-Aware Coupled Sampler Spice"
+          >
+            <option value="off" ${normalizeSamplerSpiceMode(settings.samplerSpiceMode) === 'off' ? 'selected' : ''}>🎲 Spice: Off</option>
+            <option value="subtle" ${normalizeSamplerSpiceMode(settings.samplerSpiceMode) === 'subtle' ? 'selected' : ''}>🎲 Subtle (±10%)</option>
+            <option value="wildcard" ${normalizeSamplerSpiceMode(settings.samplerSpiceMode) === 'wildcard' ? 'selected' : ''}>🎲 Wildcard</option>
+          </select>
           <label class="sna-chip-check">
             <input type="checkbox" data-sna-toggle="blindMode" ${settings.blindMode ? 'checked' : ''} />
             <span>🙈 Blind</span>
@@ -549,7 +590,7 @@ export function createCuratorModalController({
       <div class="sna-arena-slots-list" data-sna-role="arena-slots-list">
         ${
           slots.length === 0
-            ? `<span class="sna-muted">Tap <strong>+ Arena</strong> on 2–4 models below, or tap <strong>🎭 Preset Arena</strong> to compare presets on 1 model.</span>`
+            ? `<span class="sna-muted">Tap <strong>+ Arena</strong> on 2–4 models below, or tap <strong>🎭 Preset Arena</strong> / <strong>🎲 Sampler Arena</strong>.</span>`
             : slots
                 .map((s, idx) => {
                   const meta = catalogMap.get(s.modelId);
@@ -557,6 +598,10 @@ export function createCuratorModalController({
                     meta?.tier === 'sub'
                       ? '<span class="sna-badge sna-badge-sub">🟢 SUB</span>'
                       : '<span class="sna-badge sna-badge-payg">🟡 PAYG</span>';
+                  const profileInfo = s.samplerProfile ? SAMPLER_PROFILE_META[s.samplerProfile] : null;
+                  const profileBadge = profileInfo
+                    ? `<span class="sna-badge sna-badge-sampler-profile" data-sna-role="slot-profile-badge" title="${escapeHtml(profileInfo.label)}">${escapeHtml(profileInfo.badge)}</span>`
+                    : '';
                   const warn = analysis.slotWarnings.get(s.id);
                   const presetOptsHtml = buildPresetSelectOptionsHtml(
                     availablePresets,
@@ -569,6 +614,7 @@ export function createCuratorModalController({
                         <span class="sna-slot-num">#${idx + 1}</span>
                         ${tierBadge}
                         <span class="sna-slot-model-name" title="${escapeHtml(s.modelId)}">${escapeHtml(meta?.name || s.modelId)}</span>
+                        ${profileBadge}
                         ${warn ? `<span class="sna-badge sna-badge-warn" title="${escapeHtml(warn.message)}">⚠️</span>` : ''}
                       </div>
                       <div class="sna-slot-row-controls">
@@ -897,9 +943,20 @@ export function createCuratorModalController({
     `;
   }
 
+  function renderHeaderButtons() {
+    if (!backdropEl) return;
+    const updBtn = backdropEl.querySelector('[data-sna-role="modal-update-btn"]');
+    if (updBtn) {
+      const { isCheckingUpdate } = getState();
+      updBtn.disabled = Boolean(isCheckingUpdate);
+      updBtn.textContent = isCheckingUpdate ? '⏳ Checking...' : '⬆ Update';
+    }
+  }
+
   function renderAll() {
     if (!isOpen) return;
     ensureModal();
+    renderHeaderButtons();
     renderArenaBar();
     renderTabsAndToggles();
     renderList();

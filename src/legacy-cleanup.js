@@ -1,4 +1,5 @@
 import { saveExtensionSettings } from './settings.js';
+export { KNOWN_GIT_REPOS, PRESET_AUTO_GUARD_HEALED_TOAST, healPresetAutoGuardGit } from './self-update.js';
 
 export const LEGACY_GG_DISABLED_ID = 'third-party/GuidedGenerations-Extension';
 export const LEGACY_GG_TOAST =

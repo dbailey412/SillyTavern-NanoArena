@@ -109,14 +109,20 @@ export function createSteeringBarController({
     pullRegenGuidanceFromTextarea();
     regenMenuOpen = false;
     render();
-    if (typeof context?.Generate === 'function') {
+    const genFn =
+      typeof context?.generate === 'function'
+        ? context.generate
+        : typeof context?.Generate === 'function'
+          ? context.Generate
+          : null;
+    if (genFn) {
       try {
-        await context.Generate('swipe');
+        await genFn.call(context, 'swipe');
       } catch (err) {
         onToast?.(`Regen error: ${err?.message || err}`);
       }
     } else {
-      onToast?.('SillyTavern Generate() is unavailable in this host.');
+      onToast?.('SillyTavern generate() is unavailable in this host.');
     }
   }
 

@@ -7,10 +7,22 @@ import {
   compileSlotGenerationRequest,
   getActivePresetName,
   getPresetObject,
+  getTrailingAssistantChatText,
+  sanitizeOpenAiMessages,
+  stripTrailingAssistantReply,
 } from './preset-assembler.js';
+
+export { sanitizeOpenAiMessages };
+import {
+  SAMPLER_PROFILE_META,
+  applySamplerOverridesToPayload,
+  computeSlotSamplerSpice,
+} from './sampler-spice.js';
 import {
   dedupeArenaSlots,
   normalizePresetName,
+  normalizeSamplerProfile,
+  normalizeSamplerSpiceMode,
   recordArenaResult,
   saveExtensionSettings,
 } from './settings.js';
@@ -135,13 +147,29 @@ export async function submitUserTextareaIfNeeded(context, doc = globalThis.docum
  * (including preset prompt order, character card, persona, World Info,
  * WTracker/Summaryception injections, macros, and regexes) via dryRun.
  */
-export async function captureAssembledMessages({ context, openaiMod, timeoutMs = 15000 }) {
+export async function captureAssembledMessages({
+  context,
+  openaiMod,
+  timeoutMs = 15000,
+  generationType = 'normal',
+  excludeLastAssistant = false,
+}) {
+  const trailingText = excludeLastAssistant ? getTrailingAssistantChatText(context) : '';
   const eventSource = context?.eventSource;
-  const promptReadyEvent = context?.eventTypes?.CHAT_COMPLETION_PROMPT_READY;
+  const promptReadyEvent =
+    context?.eventTypes?.CHAT_COMPLETION_PROMPT_READY ||
+    context?.event_types?.CHAT_COMPLETION_PROMPT_READY ||
+    'chat_completion_prompt_ready';
+  const generateFn =
+    typeof context?.generate === 'function'
+      ? context.generate
+      : typeof context?.Generate === 'function'
+        ? context.Generate
+        : null;
 
   let captured = null;
 
-  if (eventSource && promptReadyEvent && typeof context?.Generate === 'function') {
+  if (eventSource && promptReadyEvent && generateFn) {
     const capturePromise = new Promise((resolve) => {
       let settled = false;
       const timer = setTimeout(() => {
@@ -154,16 +182,17 @@ export async function captureAssembledMessages({ context, openaiMod, timeoutMs =
 
       function handler(eventData) {
         if (settled) return;
-        const msgs = Array.isArray(eventData?.chat)
+        const rawMsgs = Array.isArray(eventData?.chat)
           ? eventData.chat
           : Array.isArray(eventData?.messages)
             ? eventData.messages
             : null;
-        if (msgs && msgs.length > 0) {
+        const sanitized = sanitizeOpenAiMessages(rawMsgs);
+        if (sanitized.length > 0) {
           settled = true;
           clearTimeout(timer);
           eventSource.removeListener?.(promptReadyEvent, handler);
-          resolve(structuredClone(msgs));
+          resolve(structuredClone(sanitized));
         }
       }
 
@@ -175,7 +204,8 @@ export async function captureAssembledMessages({ context, openaiMod, timeoutMs =
     });
 
     try {
-      await context.Generate('normal', { dryRun: true });
+      // Pass `{ dryRun: true }` as arg 2 (for mock hosts) AND `true` as arg 3 (SillyTavern/TauriTavern positional dryRun!)
+      await generateFn.call(context, generationType, { dryRun: true }, true);
     } catch {
       // Some forks abort dryRun via internal signal; listener may still have captured prompt
     }
@@ -184,10 +214,13 @@ export async function captureAssembledMessages({ context, openaiMod, timeoutMs =
   }
 
   if (Array.isArray(captured) && captured.length > 0) {
-    return captured;
+    return excludeLastAssistant && trailingText
+      ? stripTrailingAssistantReply(captured, trailingText, context?.name2 || '')
+      : captured;
   }
 
   // Fallback 1: call openaiMod.prepareOpenAIMessages directly if available
+  // Note: `prepareOpenAIMessages` returns `[chat, tokenCounts, toolData, assembly]`!
   if (typeof openaiMod?.prepareOpenAIMessages === 'function') {
     try {
       const prepared = await openaiMod.prepareOpenAIMessages(
@@ -195,20 +228,27 @@ export async function captureAssembledMessages({ context, openaiMod, timeoutMs =
           name2: context?.name2 || 'Assistant',
           charDescription: '',
           charPersonality: '',
+          scenario: '',
           Scenario: '',
           worldInfoBefore: '',
           worldInfoAfter: '',
           bias: '',
-          type: 'normal',
+          type: generationType,
           quietPrompt: '',
           quietImage: null,
           cyclePrompt: '',
           extensionPrompts: context?.extensionPrompts || {},
         },
-        false,
+        true,
       );
-      if (Array.isArray(prepared) && prepared.length > 0) {
-        return structuredClone(prepared);
+      let unwrapped = sanitizeOpenAiMessages(prepared);
+      if (unwrapped.length > 0) {
+        if (excludeLastAssistant && trailingText) {
+          unwrapped = stripTrailingAssistantReply(unwrapped, trailingText, context?.name2 || '');
+        }
+        if (unwrapped.length > 0) {
+          return structuredClone(unwrapped);
+        }
       }
     } catch {
       // Proceed to minimal fallback
@@ -216,16 +256,24 @@ export async function captureAssembledMessages({ context, openaiMod, timeoutMs =
   }
 
   // Fallback 2: construct basic chat history directly from context.chat
-  const chat = Array.isArray(context?.chat) ? context.chat : [];
-  const fallback = chat
-    .filter((m) => m && !m.is_system && typeof m.mes === 'string' && m.mes.trim())
-    .map((m) => ({
-      role: m.is_user ? 'user' : 'assistant',
-      content: m.mes,
-    }));
+  const rawChat = Array.isArray(context?.chat) ? context.chat : [];
+  const nonSystem = rawChat.filter(
+    (m) => m && !m.is_system && typeof m.mes === 'string' && m.mes.trim(),
+  );
+  const sliced =
+    excludeLastAssistant &&
+    nonSystem.length >= 2 &&
+    !nonSystem[nonSystem.length - 1].is_user
+      ? nonSystem.slice(0, -1)
+      : nonSystem;
+
+  const fallback = sliced.map((m) => ({
+    role: m.is_user ? 'user' : 'assistant',
+    content: m.mes,
+  }));
 
   if (fallback.length === 0) {
-    throw new Error('Could not assemble prompt messages — chat history is empty.');
+    throw new Error('Open a character chat (or type a message) before running Parallel Arena.');
   }
   return fallback;
 }
@@ -252,7 +300,10 @@ export async function buildModelGenerationRequest({
     }
   }
 
-  const clonedMessages = structuredClone(messages);
+  const clonedMessages = sanitizeOpenAiMessages(structuredClone(messages));
+  if (clonedMessages.length === 0) {
+    throw new Error('Open a character chat (or type a message) before running Parallel Arena.');
+  }
 
   if (typeof openaiMod?.createGenerationParameters === 'function') {
     try {
@@ -267,6 +318,7 @@ export async function buildModelGenerationRequest({
       );
       if (params?.generate_data) {
         const generateData = { ...params.generate_data };
+        generateData.messages = sanitizeOpenAiMessages(generateData.messages || clonedMessages);
         // Ensure model & NanoGPT PAYG override are set accurately on the outbound payload
         generateData.model = modelId;
         generateData.chat_completion_source = source;
@@ -374,6 +426,10 @@ export async function buildSwipeCommitData({
 
     const sendDate = new Date(cand.finishedAt || Date.now()).toISOString();
     const effectivePreset = normalizePresetName(cand.effectivePresetName || cand.presetName) || '';
+    const hasOverrides =
+      cand.samplerOverrides &&
+      typeof cand.samplerOverrides === 'object' &&
+      Object.keys(cand.samplerOverrides).length > 0;
     swipes.push(processed);
     swipeInfo.push({
       send_date: sendDate,
@@ -385,6 +441,9 @@ export async function buildSwipeCommitData({
         reasoning: cand.reasoning || '',
         arena_tier: cand.tier || 'unknown',
         ...(effectivePreset ? { preset: effectivePreset } : {}),
+        ...(cand.samplerProfile ? { sampler_profile: cand.samplerProfile } : {}),
+        ...(cand.samplerSummary ? { sampler_summary: cand.samplerSummary } : {}),
+        ...(hasOverrides ? { sampler_overrides: { ...cand.samplerOverrides } } : {}),
       },
     });
   }
@@ -392,6 +451,10 @@ export async function buildSwipeCommitData({
   const winner = successful[chosenIndex];
   const winnerSwipeInfo = swipeInfo[chosenIndex];
   const winnerPreset = normalizePresetName(winner.effectivePresetName || winner.presetName) || '';
+  const winnerHasOverrides =
+    winner.samplerOverrides &&
+    typeof winner.samplerOverrides === 'object' &&
+    Object.keys(winner.samplerOverrides).length > 0;
 
   const message = {
     name: characterName,
@@ -408,6 +471,9 @@ export async function buildSwipeCommitData({
       reasoning: winner.reasoning || '',
       arena_tier: winner.tier || 'unknown',
       ...(winnerPreset ? { preset: winnerPreset } : {}),
+      ...(winner.samplerProfile ? { sampler_profile: winner.samplerProfile } : {}),
+      ...(winner.samplerSummary ? { sampler_summary: winner.samplerSummary } : {}),
+      ...(winnerHasOverrides ? { sampler_overrides: { ...winner.samplerOverrides } } : {}),
     },
   };
 
@@ -552,10 +618,13 @@ export async function launchParallelArenaRun({
   consumeDirectorNote = null,
   directorNote = '',
   skipUserSubmit = false,
+  spiceModeOverride = null,
+  rng = Math.random,
 }) {
   const baseOai = getOaiSettings(context, openaiMod) || {};
   const source = baseOai.chat_completion_source || 'nanogpt';
   const activePresetName = getActivePresetName(context, openaiMod, doc);
+  const spiceMode = normalizeSamplerSpiceMode(spiceModeOverride ?? settings?.samplerSpiceMode);
 
   const rawSlots =
     Array.isArray(slots) && slots.length > 0
@@ -568,7 +637,9 @@ export async function launchParallelArenaRun({
           )
         : [];
 
-  const resolvedSlots = dedupeArenaSlots(rawSlots, activePresetName).slice(0, MAX_ARENA_MODELS);
+  const resolvedSlots = dedupeArenaSlots(rawSlots, activePresetName, {
+    allowDuplicatePairs: spiceMode !== 'off',
+  }).slice(0, MAX_ARENA_MODELS);
   if (resolvedSlots.length < MIN_ARENA_MODELS) {
     throw new Error(`Select at least ${MIN_ARENA_MODELS} Arena slots to launch Parallel Arena.`);
   }
@@ -578,8 +649,25 @@ export async function launchParallelArenaRun({
     ? { submitted: false, text: '' }
     : await submitUserTextareaIfNeeded(context, doc);
 
+  // Detect automatic Reroll when chat bar was empty and the latest message is an AI reply
+  const liveChat = Array.isArray(context?.chat) ? context.chat : [];
+  const nonSystemChat = liveChat.filter((m) => m && !m.is_system);
+  const lastLiveMsg = nonSystemChat.length > 0 ? nonSystemChat[nonSystemChat.length - 1] : null;
+  const isReroll = Boolean(
+    !userSubmit.submitted &&
+      lastLiveMsg &&
+      !lastLiveMsg.is_user &&
+      nonSystemChat.length >= 2,
+  );
+  const generationType = isReroll ? 'swipe' : 'normal';
+
   // Step 2: Capture baseline assembled messages ONCE via dryRun (warms World Info & extensionPrompts)
-  const baselineMessages = await captureAssembledMessages({ context, openaiMod });
+  const baselineMessages = await captureAssembledMessages({
+    context,
+    openaiMod,
+    generationType,
+    excludeLastAssistant: isReroll,
+  });
 
   // Step 2b: Consume ephemeral 1-turn Director Note once so it flows into EVERY slot
   const activeDirectorNote =
@@ -608,6 +696,8 @@ export async function launchParallelArenaRun({
     const effectivePresetName = requestedPreset || activePresetName || '';
     const usesCustomPreset = Boolean(requestedPreset && requestedPreset !== activePresetName);
     const presetObj = effectivePresetName ? getPresetObject(effectivePresetName, openaiMod) : null;
+    const samplerProfile = normalizeSamplerProfile(slot.samplerProfile);
+    const profileMeta = samplerProfile ? SAMPLER_PROFILE_META[samplerProfile] : null;
 
     return {
       id: `cand-${idx}-${Date.now().toString(36)}`,
@@ -619,6 +709,12 @@ export async function launchParallelArenaRun({
       effectivePresetName,
       usesCustomPreset,
       presetObj,
+      samplerProfile,
+      samplerProfileLabel: profileMeta?.label || '',
+      samplerRegime: '',
+      samplerSummary: '',
+      samplerOverrides: {},
+      isSamplerBaseline: false,
       companionWarning: lineupAnalysis.slotWarnings.get(slot.id) || null,
       tier,
       priceShort: meta?.priceShort || '',
@@ -635,16 +731,24 @@ export async function launchParallelArenaRun({
     };
   });
 
+  const hasSamplerProfiles = resolvedSlots.some((s) => Boolean(normalizeSamplerProfile(s.samplerProfile)));
+  const hasSamplerSpice = spiceMode !== 'off' || hasSamplerProfiles;
+
   const runState = {
     id: `arena-${runStartedAt.toString(36)}`,
     source,
     activePresetName,
+    spiceMode,
+    hasSamplerSpice,
+    hasSamplerProfiles,
     hasMixedPresets: lineupAnalysis.hasMixedPresets,
     hasCustomPreset: lineupAnalysis.hasCustomOverride,
     showDisplayRegexInfo: lineupAnalysis.showDisplayRegexInfo,
     companionWarnings: lineupAnalysis.companionWarnings,
     startedAt: runStartedAt,
     finishedAt: null,
+    isReroll,
+    generationType,
     submittedUserMessage: userSubmit.submitted,
     userPromptPreview: userSubmit.text,
     wasBlind: Boolean(settings?.blindMode),
@@ -698,16 +802,39 @@ export async function launchParallelArenaRun({
         directorNote: activeDirectorNote,
         directorNoteRole: settings?.directorNoteRole || 'system',
         directorNoteDepth: settings?.directorNoteDepth ?? 0,
+        generationType,
+        excludeLastAssistant: isReroll,
       });
 
       if (compiled.presetObj && !cand.presetObj) {
         cand.presetObj = compiled.presetObj;
       }
 
+      // Apply model-aware coupled Sampler Spice or Sampler Arena profile if active
+      let payload = compiled.generateData;
+      const spiceResult = computeSlotSamplerSpice({
+        modelId: cand.modelId,
+        modelMeta: catalogMap?.get(cand.modelId) || null,
+        baseSettings: compiled.slotSettings || baseOai,
+        spiceMode,
+        samplerProfile: cand.samplerProfile,
+        rng,
+      });
+      if (spiceResult.active) {
+        payload = applySamplerOverridesToPayload(payload, spiceResult);
+        cand.samplerRegime = spiceResult.regime;
+        cand.samplerProfileLabel = spiceResult.samplerProfileLabel || cand.samplerProfileLabel;
+        cand.samplerSummary = spiceResult.samplerSummary;
+        cand.isSamplerBaseline = Boolean(spiceResult.isBaseline);
+        cand.samplerOverrides = spiceResult.isBaseline
+          ? { ...(spiceResult.baselineSnapshot || {}) }
+          : { ...(spiceResult.samplerOverrides || {}) };
+      }
+
       const response = await fetchImpl('/api/backends/chat-completions/generate', {
         method: 'POST',
         headers,
-        body: JSON.stringify(compiled.generateData),
+        body: JSON.stringify(payload),
         signal: cand.abortController.signal,
       });
 

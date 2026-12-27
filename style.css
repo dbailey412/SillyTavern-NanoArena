@@ -1633,3 +1633,53 @@
   letter-spacing: 0.04em;
   color: #94a3b8;
 }
+
+
+/* ==========================================================================
+   v2.2.0 Additions — Coupled Sampler Spice, Sampler Arena & Self-Update UI
+   ========================================================================== */
+
+.sna-version-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  background: rgba(56, 189, 248, 0.16);
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  color: #bae6fd;
+  vertical-align: middle;
+}
+
+.sna-badge-sampler-profile {
+  background: rgba(14, 165, 233, 0.2);
+  color: #bae6fd;
+  border: 1px solid rgba(56, 189, 248, 0.5);
+}
+
+.sna-badge-sampler {
+  background: rgba(16, 185, 129, 0.16);
+  color: #a7f3d0;
+  border: 1px solid rgba(52, 211, 153, 0.45);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+}
+
+.sna-spice-select {
+  min-height: 36px;
+  max-width: 160px;
+}
+
+.sna-settings-update-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px dashed rgba(255, 255, 255, 0.1);
+}
+
+.sna-card-footer-row {
+  flex-wrap: wrap;
+}
