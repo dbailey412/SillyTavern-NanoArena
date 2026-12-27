@@ -20,6 +20,7 @@ const MOCK_SUB_CATALOG = {
   object: 'list',
   data: [
     { id: 'deepseek/deepseek-v4-flash', owned_by: 'deepseek' },
+    { id: 'deepseek/deepseek-v4-pro-0813', owned_by: 'deepseek' },
     { id: 'z-ai/glm-5.3-flash-uncensored', owned_by: 'z-ai' },
     { id: 'sub-only/veiled-calla-12b', owned_by: 'community' },
   ],
@@ -33,6 +34,14 @@ const MOCK_DETAILED_CATALOG = {
       name: 'DeepSeek V4 Flash',
       context_length: 262144,
       pricing: { prompt: 0.1, completion: 0.4, currency: 'USD', unit: 'per_million_tokens' },
+      capabilities: { reasoning: true, vision: false },
+      subscription: { included: true },
+    },
+    {
+      id: 'deepseek/deepseek-v4-pro-0813',
+      name: 'DeepSeek V4 Pro',
+      context_length: 262144,
+      pricing: { prompt: 0.25, completion: 0.9, currency: 'USD', unit: 'per_million_tokens' },
       capabilities: { reasoning: true, vision: false },
       subscription: { included: true },
     },
@@ -104,6 +113,15 @@ function buildMockHostHtml() {
   </div>
 
   <div id="nanogpt_form" data-source="nanogpt">
+    <select id="settings_preset_openai">
+      <option value="Default" selected>Default</option>
+      <option value="Celia V5.4">Celia V5.4</option>
+      <option value="Freaky Frankenstein 5.8">Freaky Frankenstein 5.8</option>
+      <option value="DEUS EX MACHINA V5.0">DEUS EX MACHINA V5.0</option>
+      <option value="Megumin Suite v2">Megumin Suite v2</option>
+      <option value="Weep v4.2">Weep v4.2</option>
+      <option value="Weep v3.1">Weep v3.1</option>
+    </select>
     <select id="model_nanogpt_select">
       <option value="deepseek/deepseek-v4-flash">deepseek/deepseek-v4-flash</option>
     </select>
@@ -124,6 +142,7 @@ function buildMockHostHtml() {
     window.__unauthorizedChatMutations = [];
     window.__saveChatCalls = 0;
     window.__singleModelPrompts = [];
+    window.__adoptedPresets = [];
 
     const chatEl = document.getElementById('chat');
     const chatObserver = new MutationObserver((records) => {
@@ -288,10 +307,54 @@ function startMockServer() {
           nanogpt_model: 'deepseek/deepseek-v4-flash',
           nanogpt_provider: '',
           nanogpt_payg_override: false,
+          preset_settings_openai: 'Default',
           temp_openai: 0.9,
           openai_max_tokens: 512,
           stream_openai: true,
         };
+        function makeMockPreset(name, sysPrompt, temp, regexScripts = []) {
+          return {
+            name,
+            temp_openai: temp,
+            top_p_openai: 0.95,
+            openai_max_tokens: 512,
+            prompts: [
+              { identifier: 'main', name: 'Main', role: 'system', content: sysPrompt, enabled: true },
+              { identifier: 'chatHistory', name: 'Chat History', marker: true, enabled: true },
+            ],
+            prompt_order: [
+              {
+                character_id: 100001,
+                order: [
+                  { identifier: 'main', enabled: true },
+                  { identifier: 'chatHistory', enabled: true },
+                ],
+              },
+            ],
+            extensions: { regex_scripts: regexScripts },
+          };
+        }
+        export const openai_setting_names = {
+          'Default': 0,
+          'Celia V5.4': 1,
+          'Freaky Frankenstein 5.8': 2,
+          'DEUS EX MACHINA V5.0': 3,
+          'Megumin Suite v2': 4,
+          'Weep v4.2': 5,
+          'Weep v3.1': 6,
+        };
+        export const openai_settings = [
+          makeMockPreset('Default', 'DEFAULT_PRESET_PROMPT', 0.9),
+          makeMockPreset('Celia V5.4', 'PRESET_CELIA_PROMPT', 1.05, [
+            { findRegex: '/\\\\[CELIA_PERM\\\\]/g', replaceString: '', placement: [2], disabled: false, markdownOnly: false, promptOnly: false },
+            { findRegex: '/\\\\[CELIA_DISP\\\\]/g', replaceString: '★', placement: [2], disabled: false, markdownOnly: true, promptOnly: false },
+          ]),
+          makeMockPreset('Freaky Frankenstein 5.8', 'PRESET_FRANKENSTEIN_PROMPT', 1.25),
+          makeMockPreset('DEUS EX MACHINA V5.0', 'PRESET_DEUS_PROMPT', 0.72),
+          makeMockPreset('Megumin Suite v2', 'PRESET_MEGUMIN_PROMPT', 0.95),
+          makeMockPreset('Weep v4.2', 'PRESET_WEEP4_PROMPT', 1.0),
+          makeMockPreset('Weep v3.1', 'PRESET_WEEP3_PROMPT', 1.0),
+        ];
         export async function createGenerationParameters(settings, model, _type, messages) {
           return {
             stream: true,
@@ -299,6 +362,7 @@ function startMockServer() {
             generate_data: {
               model,
               messages,
+              temperature: settings.temp_openai,
               stream: true,
               chat_completion_source: settings.chat_completion_source,
               nanogpt_payg_override: Boolean(settings.nanogpt_payg_override),
@@ -307,6 +371,25 @@ function startMockServer() {
         }
         export function addAndSelectCustomModelForSource(_source, modelId) {
           oai_settings.nanogpt_model = modelId;
+        }
+      `);
+      return;
+    }
+
+    if (urlPath === '/scripts/preset-manager.js') {
+      res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' });
+      res.end(`
+        import { oai_settings } from '/scripts/openai.js';
+        export function getPresetManager(type) {
+          if (type !== 'openai') return null;
+          return {
+            async selectPreset(name) {
+              oai_settings.preset_settings_openai = name;
+              const sel = document.getElementById('settings_preset_openai');
+              if (sel) sel.value = name;
+              window.__adoptedPresets.push(name);
+            },
+          };
         }
       `);
       return;
@@ -337,6 +420,7 @@ function startMockServer() {
 
       generationRequests.push({
         model: body.model,
+        temperature: body.temperature,
         nanogpt_payg_override: body.nanogpt_payg_override,
         messages: body.messages || [],
         messagesCount: body.messages?.length || 0,
@@ -361,6 +445,21 @@ function startMockServer() {
         chunks = [
           `I push open the oak tavern door `,
           `and shake rain from my coat.`,
+        ];
+      } else if (firstSys.includes('PRESET_CELIA_PROMPT')) {
+        chunks = [
+          `[CELIA_PERM] [CELIA_DISP] Celia atmospheric opening.\n\n`,
+          `"Celia lyrical dialogue!"`,
+        ];
+      } else if (firstSys.includes('PRESET_FRANKENSTEIN_PROMPT')) {
+        chunks = [
+          `<details><summary>HUD</summary>Mood: Wild</details>\n\n`,
+          `Frankenstein vivid prose.`,
+        ];
+      } else if (firstSys.includes('PRESET_DEUS_PROMPT')) {
+        chunks = [
+          `Deus Ex Machina crisp scene.\n\n`,
+          `"Deus tactical response."`,
         ];
       } else {
         chunks = [
@@ -465,7 +564,7 @@ async function runSmokeTest() {
 
     // Wait for catalog load & automatic legacy GuidedGenerations cleanup
     await page.waitForSelector('.sna-curator-toolbar [data-sna-role="billing-badge"]');
-    await page.waitForFunction(() => window.SillyTavernNanoArena?.getState()?.catalogModels?.length === 6);
+    await page.waitForFunction(() => window.SillyTavernNanoArena?.getState()?.catalogModels?.length === 7);
     await page.waitForFunction(
       () => window.SillyTavernNanoArena?.getState()?.settings?.guidedGenerationsRemoved === true,
     );
@@ -489,7 +588,7 @@ async function runSmokeTest() {
 
     // 2. Verify Curator v1.0.0 features: model_list sync, filter pills, Auto-PAYG Billing Guard
     const syncedListLen = await page.evaluate(() => window.__openaiMod.model_list.length);
-    assert.equal(syncedListLen, 6);
+    assert.equal(syncedListLen, 7);
 
     await page.click('.sna-curator-toolbar button[data-sna-tier="payg"]');
     await page.selectOption('#model_nanogpt_select', 'anthropic/claude-sonnet-4');
@@ -715,20 +814,158 @@ async function runSmokeTest() {
     );
     assert.equal(singleModelCheck.noteAfter, '', 'Director Note should auto-clear after single-model regen');
 
-    // 10. CRITICAL: Verify ZERO unauthorized custom elements were ever inserted directly inside #chat
+    // 10. v2.1.0 E2E: Contextual Megumin warning + Same-Model 3-Preset Blind Arena + Scoped Regex + Stitch Tip + Auto-Adopt Winning Preset!
+    await page.click('.sna-curator-toolbar button[data-sna-action="open-curator"]');
+    await page.waitForSelector('[data-sna-component="curator-modal"]:not(.sna-hidden)');
+
+    // Select Megumin Suite v2 in Slot #1 -> verify amber Megumin warning + display-regex info note appear
+    const firstSlotSelect = '[data-sna-role="slot-preset-select"] >> nth=0';
+    await page.selectOption(firstSlotSelect, 'Megumin Suite v2');
+    const megWarnText = await page.textContent(
+      '[data-sna-role="companion-warning"][data-sna-warn-kind="megumin"]',
+    );
+    assert.ok(megWarnText && megWarnText.includes('Chomusuke'), 'Megumin companion warning should appear');
+    const dispInfoCount = await page.locator('[data-sna-role="display-regex-info"]').count();
+    assert.equal(dispInfoCount, 1, 'Display-regex info note should appear when custom preset is selected');
+
+    // Open "🎭 Preset Arena" quick builder to configure Same-Model 3-Preset Arena:
+    // deepseek/deepseek-v4-pro-0813 × (Celia V5.4, Freaky Frankenstein 5.8, DEUS EX MACHINA V5.0)
+    await page.click('button[data-sna-modal-action="toggle-preset-builder"]');
+    await page.waitForSelector('[data-sna-role="preset-builder"]');
+    await page.selectOption('[data-sna-role="preset-builder-model"]', 'deepseek/deepseek-v4-pro-0813');
+
+    // Uncheck any pre-checked presets one by one (handles live re-render), then check the exact 3 target presets
+    while ((await page.locator('input[data-sna-role="preset-builder-check"]:checked').count()) > 0) {
+      await page.locator('input[data-sna-role="preset-builder-check"]:checked').first().uncheck();
+    }
+    for (const pName of ['Celia V5.4', 'Freaky Frankenstein 5.8', 'DEUS EX MACHINA V5.0']) {
+      await page.check(`input[data-sna-role="preset-builder-check"][value="${pName}"]`);
+    }
+    // Ensure Blind Mode is enabled
+    await page.check('[data-sna-component="curator-modal"] input[data-sna-toggle="blindMode"]');
+
+    const prePresetArenaCount = generationRequests.length;
+    await page.click('button[data-sna-modal-action="run-preset-builder"]');
+
+    await page.waitForSelector('[data-sna-component="arena-drawer"]:not(.sna-hidden)');
+    await page.waitForFunction(() => document.querySelectorAll('.sna-arena-card.sna-status-done').length === 3);
+
+    const presetReqs = generationRequests.slice(prePresetArenaCount).filter((r) => r.kind === 'arena');
+    assert.equal(presetReqs.length, 3, 'Expected 3 concurrent same-model preset requests');
+    assert.ok(
+      presetReqs.every((r) => r.model === 'deepseek/deepseek-v4-pro-0813'),
+      'All 3 Preset Arena requests should target deepseek/deepseek-v4-pro-0813',
+    );
+    const presetTemps = presetReqs.map((r) => r.temperature).sort((a, b) => a - b);
+    assert.deepEqual(presetTemps, [0.72, 1.05, 1.25], 'Expected 3 distinct preset temperatures');
+    const presetSysPrompts = presetReqs.map((r) => r.messages[0]?.content || '');
+    assert.ok(presetSysPrompts.some((s) => s.includes('PRESET_CELIA_PROMPT')));
+    assert.ok(presetSysPrompts.some((s) => s.includes('PRESET_FRANKENSTEIN_PROMPT')));
+    assert.ok(presetSysPrompts.some((s) => s.includes('PRESET_DEUS_PROMPT')));
+
+    // Verify global active preset was NOT mutated during parallel compilation
+    const activePresetDuringRun = await page.evaluate(
+      () => window.__openaiMod.oai_settings.preset_settings_openai,
+    );
+    assert.equal(activePresetDuringRun, 'Default', 'Global active preset must remain untouched before picking');
+
+    // Verify Blind Mode masks BOTH model name AND preset name on all cards before reveal
+    const blindCardHeaders = await page.evaluate(() =>
+      [...document.querySelectorAll('.sna-arena-card .sna-card-header')].map((el) => el.textContent),
+    );
+    for (const hdr of blindCardHeaders) {
+      assert.ok(!hdr.includes('Celia'), 'Blind Mode must mask Celia preset name');
+      assert.ok(!hdr.includes('Frankenstein'), 'Blind Mode must mask Frankenstein preset name');
+      assert.ok(!hdr.includes('DEUS'), 'Blind Mode must mask DEUS preset name');
+      assert.ok(!hdr.includes('DeepSeek'), 'Blind Mode must mask model name');
+    }
+
+    // Verify Arena Drawer footer shows Switch active preset toggle + display-regex disclaimer
+    const footerInfo = await page.evaluate(() => ({
+      toggleChecked: document.querySelector('input[data-sna-arena-toggle="autoAdoptWinningPreset"]')?.checked,
+      noteText: document.querySelector('[data-sna-role="display-regex-note"]')?.textContent || '',
+    }));
+    assert.equal(footerInfo.toggleChecked, true, 'Auto-adopt winning preset toggle should default ON');
+    assert.ok(footerInfo.noteText.includes('Display-only styling regexes'));
+
+    // Open Stitch tab -> verify mixed-preset Stitch tip banner appears!
+    await page.click('.sna-arena-mobile-tabs button.sna-arena-tab-stitch');
+    await page.waitForSelector('[data-sna-role="stitch-mixed-tip"]');
+    const stitchTipText = await page.textContent('[data-sna-role="stitch-mixed-tip"]');
+    assert.ok(stitchTipText.includes('Mixed preset formats detected'));
+
+    // Switch back to Cards, reveal models & presets, verify Celia scoped display regex preview, then pick Celia V5.4!
+    await page.click('.sna-arena-header button[data-sna-arena-action="open-stitch-tab"]');
+    await page.click('button[data-sna-arena-action="reveal"]');
+
+    const revealedBadges = await page.evaluate(() =>
+      [...document.querySelectorAll('[data-sna-role="candidate-preset-badge"]')].map((el) => el.textContent),
+    );
+    assert.ok(revealedBadges.some((b) => b.includes('Preset: Celia V5.4')));
+    assert.ok(revealedBadges.some((b) => b.includes('Preset: Freaky Frankenstein 5.8')));
+    assert.ok(revealedBadges.some((b) => b.includes('Preset: DEUS EX MACHINA V5.0')));
+
+    // Verify Celia card preview applied scoped display regex (`[CELIA_DISP]` -> `★`, `[CELIA_PERM]` stripped)
+    const celiaCardInfo = await page.evaluate(() => {
+      const cards = [...document.querySelectorAll('.sna-arena-card')];
+      const celiaCard = cards.find((c) => c.textContent.includes('Preset: Celia V5.4'));
+      return {
+        candId: celiaCard?.dataset.snaCardId || '',
+        bodyText: celiaCard?.querySelector('.sna-card-body')?.textContent || '',
+      };
+    });
+    assert.ok(celiaCardInfo.candId, 'Could not locate Celia candidate card');
+    assert.ok(celiaCardInfo.bodyText.includes('★'), 'Celia scoped markdownOnly display regex should preview');
+    assert.ok(!celiaCardInfo.bodyText.includes('[CELIA_PERM]'), 'Celia permanent regex should strip token in preview');
+
+    // Pick Celia V5.4 as winner -> verify preset adopted & swipe_info.extra.preset persisted!
+    await page.evaluate((id) => {
+      const btn = document.querySelector(
+        `button[data-sna-arena-action="pick"][data-sna-cand-id="${id}"]`,
+      );
+      btn?.click();
+    }, celiaCardInfo.candId);
+    await page.waitForSelector('[data-sna-component="arena-drawer"]', { state: 'hidden' });
+
+    const finalPresetCheck = await page.evaluate(() => {
+      const ctx = window.SillyTavern.getContext();
+      const last = ctx.chat.at(-1);
+      const settings = window.SillyTavernNanoArena.getState().settings;
+      return {
+        adoptedPresets: window.__adoptedPresets,
+        activePresetNow: window.__openaiMod.oai_settings.preset_settings_openai,
+        winnerPresetExtra: last?.extra?.preset || '',
+        swipePresets: (last?.swipe_info || []).map((s) => s?.extra?.preset).filter(Boolean),
+        comboCount: Object.keys(settings?.comboLeaderboard || {}).length,
+        unauthorizedChatMutations: window.__unauthorizedChatMutations,
+      };
+    });
+
+    assert.ok(
+      finalPresetCheck.adoptedPresets.includes('Celia V5.4'),
+      'presetManager.selectPreset should adopt winning Celia V5.4 preset',
+    );
+    assert.equal(finalPresetCheck.activePresetNow, 'Celia V5.4');
+    assert.equal(finalPresetCheck.winnerPresetExtra, 'Celia V5.4');
+    assert.ok(finalPresetCheck.swipePresets.includes('Celia V5.4'));
+    assert.ok(finalPresetCheck.swipePresets.includes('Freaky Frankenstein 5.8'));
+    assert.ok(finalPresetCheck.swipePresets.includes('DEUS EX MACHINA V5.0'));
+    assert.equal(finalPresetCheck.comboCount, 3, 'Combo leaderboard should track all 3 tested Model×Preset combos');
+
+    // 11. CRITICAL: Verify ZERO unauthorized custom elements were ever inserted directly inside #chat
     assert.deepEqual(
-      singleModelCheck.unauthorizedChatMutations,
+      finalPresetCheck.unauthorizedChatMutations,
       [],
-      `Detected forbidden DOM mutation inside #chat: ${JSON.stringify(singleModelCheck.unauthorizedChatMutations)}`,
+      `Detected forbidden DOM mutation inside #chat: ${JSON.stringify(finalPresetCheck.unauthorizedChatMutations)}`,
     );
 
     assert.deepEqual(pageErrors, [], `Unexpected page errors: ${pageErrors.join('; ')}`);
     assert.deepEqual(consoleErrors, [], `Unexpected console errors: ${consoleErrors.join('; ')}`);
 
     console.log(
-      `[Playwright E2E v2.0 PASS] Mobile 390x844 smoke test green! ` +
-        `Legacy GG auto-removed, Director Note injected & auto-cleared across 3 concurrent models (${wallMs}ms, spread ${startSpreadMs}ms), ` +
-        `Arena Stitch committed (${stitchedCommit.swipes.length} swipes), $0 Sub Helper Revise appended swipe #5, ` +
+      `[Playwright E2E v2.1 PASS] Mobile 390x844 smoke test green! ` +
+        `v1+v2 flows preserved, Same-Model 3-Preset Blind Arena sent 3 distinct prompts/temps (${presetTemps.join(', ')}), ` +
+        `Megumin warning + Display-Regex note + Mixed-Preset Stitch tip verified, Celia V5.4 adopted on commit, ` +
         `0 unauthorized #chat mutations.`,
     );
   } finally {

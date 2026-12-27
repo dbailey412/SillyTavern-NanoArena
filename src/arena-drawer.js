@@ -1,4 +1,8 @@
 import { countWords } from './arena-runner.js';
+import {
+  DISPLAY_REGEX_INFO_TEXT,
+  applyPresetOutputRegexes,
+} from './preset-assembler.js';
 import { runSurgicalRevise } from './revise-runner.js';
 import { saveExtensionSettings } from './settings.js';
 import { buildDonorsFromArenaRun, createStitchSession } from './stitch-engine.js';
@@ -34,13 +38,15 @@ export function formatRpHtml(rawText) {
 
 /**
  * Compute visible candidate display header respecting Blind Taste-Test Mode.
+ * In Blind Mode, BOTH model name AND preset name are masked until revealed or picked!
  */
 export function getCandidateDisplayMeta(cand, isBlindMasked) {
   if (isBlindMasked) {
     return {
       title: `Candidate ${cand.letter}`,
-      subtitle: 'Blind Taste-Test · Model hidden',
+      subtitle: 'Blind Taste-Test · Model & preset hidden',
       tierBadge: '<span class="sna-badge sna-badge-muted">🙈 Blind</span>',
+      presetBadge: '',
     };
   }
 
@@ -51,11 +57,36 @@ export function getCandidateDisplayMeta(cand, isBlindMasked) {
         ? `<span class="sna-badge sna-badge-payg">🟡 PAYG${cand.priceShort ? ` · ${escapeHtml(cand.priceShort)}` : ''}</span>`
         : '<span class="sna-badge sna-badge-muted">API</span>';
 
+  const effectivePreset = cand.effectivePresetName || cand.presetName || '';
+  const warnTitle = cand.companionWarning?.message
+    ? ` title="${escapeHtml(cand.companionWarning.message)}"`
+    : '';
+  const warnSuffix = cand.companionWarning ? ' ⚠️' : '';
+  const presetBadge = effectivePreset
+    ? `<span class="sna-badge sna-badge-preset${cand.companionWarning ? ' sna-badge-warn' : ''}" data-sna-role="candidate-preset-badge"${warnTitle}>Preset: ${escapeHtml(effectivePreset)}${warnSuffix}</span>`
+    : '';
+
   return {
     title: cand.modelName || cand.modelId,
     subtitle: cand.modelId,
     tierBadge,
+    presetBadge,
   };
+}
+
+function getCandidatePreviewText(cand) {
+  if (!cand?.content) return '';
+  if (
+    cand.presetObj &&
+    Array.isArray(cand.presetObj?.extensions?.regex_scripts) &&
+    cand.presetObj.extensions.regex_scripts.length > 0
+  ) {
+    return applyPresetOutputRegexes(cand.content, {
+      presetObj: cand.presetObj,
+      forDisplayOnly: true,
+    });
+  }
+  return cand.content;
 }
 
 export function createArenaDrawerController({
@@ -123,6 +154,7 @@ export function createArenaDrawerController({
         <nav class="sna-arena-mobile-tabs" data-sna-slot="mobile-tabs" role="tablist"></nav>
         <main class="sna-arena-cards" data-sna-slot="cards"></main>
         <section class="sna-arena-stitch-panel sna-hidden" data-sna-slot="stitch-panel"></section>
+        <footer class="sna-arena-drawer-footer sna-hidden" data-sna-slot="drawer-footer"></footer>
       </div>
     `;
 
@@ -134,6 +166,16 @@ export function createArenaDrawerController({
       if (!btn) return;
       event.preventDefault();
       await handleAction(btn);
+    });
+
+    drawerEl.addEventListener('change', (event) => {
+      const toggle = event.target.closest('input[data-sna-arena-toggle]');
+      if (!toggle) return;
+      const { settings, context } = getState();
+      if (toggle.dataset.snaArenaToggle === 'autoAdoptWinningPreset') {
+        settings.autoAdoptWinningPreset = Boolean(toggle.checked);
+        saveExtensionSettings(context);
+      }
     });
 
     drawerEl.addEventListener('input', (event) => {
@@ -446,8 +488,13 @@ export function createArenaDrawerController({
             result.otherCount > 0
               ? ` — ${result.otherCount} other response${result.otherCount === 1 ? '' : 's'} saved as swipes!`
               : '!';
+          const presetNote = result.adoptedPreset
+            ? ` · Active preset switched to ${result.adoptedPreset}`
+            : result.winner.effectivePresetName && currentRun?.hasMixedPresets
+              ? ` · Preset: ${result.winner.effectivePresetName}`
+              : '';
           showToast(
-            `Picked ${result.winner.modelName || result.winner.modelId} (${tierTag})${swipeNote}`,
+            `Picked ${result.winner.modelName || result.winner.modelId} (${tierTag})${presetNote}${swipeNote}`,
           );
         }
       } catch (err) {
@@ -510,10 +557,17 @@ export function createArenaDrawerController({
 
     const headerSlot = drawerEl.querySelector('[data-sna-slot="header"]');
     if (headerSlot) {
+      const presetHeaderPill =
+        currentRun.hasMixedPresets || currentRun.hasCustomPreset
+          ? isBlindMasked
+            ? '<span class="sna-chip">🎭 Blind Preset Test</span>'
+            : '<span class="sna-chip">🎭 Preset Arena</span>'
+          : '';
       headerSlot.innerHTML = `
         <div class="sna-arena-header-left">
           <strong class="sna-arena-heading">⚔️ Parallel Arena</strong>
           <span class="sna-arena-progress">${doneCount}/${currentRun.candidates.length} ready</span>
+          ${presetHeaderPill}
         </div>
         <div class="sna-arena-header-actions">
           ${
@@ -559,7 +613,9 @@ export function createArenaDrawerController({
                   : '⚠';
           const shortLabel = isBlindMasked
             ? `${statusDot} ${cand.letter}`
-            : `${statusDot} ${cand.letter}: ${meta.title.slice(0, 14)}`;
+            : currentRun.hasMixedPresets && cand.effectivePresetName
+              ? `${statusDot} ${cand.letter}: ${cand.effectivePresetName.slice(0, 14)}`
+              : `${statusDot} ${cand.letter}: ${meta.title.slice(0, 14)}`;
           const isActive = !stitchModeActive && idx === activeCardIndex;
           return `
             <button
@@ -592,6 +648,27 @@ export function createArenaDrawerController({
 
     const cardsSlot = drawerEl.querySelector('[data-sna-slot="cards"]');
     const stitchPanel = drawerEl.querySelector('[data-sna-slot="stitch-panel"]');
+    const footerSlot = drawerEl.querySelector('[data-sna-slot="drawer-footer"]');
+
+    if (footerSlot) {
+      const showPresetFooter = Boolean(
+        !stitchModeActive && (currentRun.hasMixedPresets || currentRun.hasCustomPreset),
+      );
+      footerSlot.classList.toggle('sna-hidden', !showPresetFooter);
+      if (showPresetFooter) {
+        footerSlot.innerHTML = `
+          <label class="sna-arena-adopt-toggle" title="${escapeHtml(DISPLAY_REGEX_INFO_TEXT)}">
+            <input
+              type="checkbox"
+              data-sna-arena-toggle="autoAdoptWinningPreset"
+              ${settings.autoAdoptWinningPreset !== false ? 'checked' : ''}
+            />
+            <span>Switch active preset to winner</span>
+          </label>
+          <span class="sna-arena-footer-note" data-sna-role="display-regex-note">${escapeHtml(DISPLAY_REGEX_INFO_TEXT)}</span>
+        `;
+      }
+    }
 
     if (stitchPanel) {
       stitchPanel.classList.toggle('sna-hidden', !stitchModeActive);
@@ -638,8 +715,9 @@ export function createArenaDrawerController({
               hasOriginal && cand.isShowingRevised
                 ? `<div class="sna-revised-banner">✏️ Revised${cand.revisionFeedback ? `: "${escapeHtml(cand.revisionFeedback)}"` : ''}</div>`
                 : '';
-            const contentHtml = cand.content
-              ? formatRpHtml(cand.content)
+            const previewText = getCandidatePreviewText(cand);
+            const contentHtml = previewText
+              ? formatRpHtml(previewText)
               : `<div class="sna-streaming-placeholder">Generating response…</div>`;
             bodyHtml = `${reasoningHtml}${revisedBanner}<div class="sna-rp-content">${contentHtml}</div>`;
           }
@@ -700,6 +778,7 @@ export function createArenaDrawerController({
                 </div>
                 <div class="sna-card-badges">
                   ${meta.tierBadge}
+                  ${meta.presetBadge}
                   <span class="sna-chip" data-sna-timer="${escapeHtml(cand.id)}">${elapsedStr}</span>
                   <span class="sna-chip" data-sna-wordcount="${escapeHtml(cand.id)}">${cand.wordCount}w</span>
                 </div>

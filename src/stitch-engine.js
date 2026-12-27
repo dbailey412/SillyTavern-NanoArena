@@ -253,15 +253,22 @@ export function buildDonorsFromArenaRun(runState) {
   const isBlindMasked = Boolean(runState.wasBlind && !runState.revealed);
   return runState.candidates
     .filter((c) => c.status === 'done' && typeof c.content === 'string' && c.content.trim())
-    .map((c, idx) => ({
-      id: c.id,
-      modelId: c.modelId,
-      label: isBlindMasked ? `Candidate ${c.letter}` : c.modelName || c.modelId,
-      shortBadge: c.letter || String(idx + 1),
-      tier: c.tier || 'unknown',
-      text: c.content,
-      colorIndex: idx % 4,
-    }));
+    .map((c, idx) => {
+      const presetName = c.effectivePresetName || c.presetName || '';
+      const baseLabel = c.modelName || c.modelId;
+      const revealedLabel =
+        runState.hasMixedPresets && presetName ? `${baseLabel} · ${presetName}` : baseLabel;
+      return {
+        id: c.id,
+        modelId: c.modelId,
+        presetName,
+        label: isBlindMasked ? `Candidate ${c.letter}` : revealedLabel,
+        shortBadge: c.letter || String(idx + 1),
+        tier: c.tier || 'unknown',
+        text: c.content,
+        colorIndex: idx % 4,
+      };
+    });
 }
 
 /**
@@ -271,16 +278,26 @@ export function buildDonorsFromMessageSwipes(msg) {
   if (!msg) return [];
   const rawSwipes = Array.isArray(msg.swipes) && msg.swipes.length > 0 ? msg.swipes : [msg.mes || ''];
   const swipeInfo = Array.isArray(msg.swipe_info) ? msg.swipe_info : [];
+  const distinctPresets = new Set(
+    swipeInfo.map((info) => info?.extra?.preset).filter((p) => typeof p === 'string' && p.trim()),
+  );
+  const showPresetInLabel = distinctPresets.size >= 2;
   return rawSwipes
     .map((text, idx) => {
       const info = swipeInfo[idx] || {};
       const modelId = info?.extra?.model || msg?.extra?.model || '';
+      const presetName = info?.extra?.preset || msg?.extra?.preset || '';
       const shortModel = modelId ? modelId.split('/').pop() : '';
+      let label = shortModel ? `Swipe #${idx + 1} (${shortModel})` : `Swipe #${idx + 1}`;
+      if (showPresetInLabel && presetName) {
+        label = `${label} · ${presetName}`;
+      }
       return {
         id: `swipe-${idx}`,
         swipeIndex: idx,
         modelId: modelId || `swipe-${idx + 1}`,
-        label: shortModel ? `Swipe #${idx + 1} (${shortModel})` : `Swipe #${idx + 1}`,
+        presetName,
+        label,
         shortBadge: `#${idx + 1}`,
         tier: info?.extra?.arena_tier || 'unknown',
         text: String(text || ''),
@@ -320,6 +337,7 @@ export function createStitchSession({ donors = [], granularity = 'paragraphs', i
   const cleanDonors = donors.map((d, idx) => ({
     id: d.id || `donor-${idx}`,
     modelId: d.modelId || d.id || `donor-${idx}`,
+    presetName: d.presetName || '',
     label: d.label || `Source ${idx + 1}`,
     shortBadge: d.shortBadge || String(idx + 1),
     tier: d.tier || 'unknown',
@@ -532,6 +550,7 @@ export function createStitchSession({ donors = [], granularity = 'paragraphs', i
           d.label = fresh.label;
           d.shortBadge = fresh.shortBadge;
           d.modelId = fresh.modelId;
+          d.presetName = fresh.presetName || d.presetName || '';
           d.tier = fresh.tier;
         }
       }

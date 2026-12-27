@@ -1,8 +1,20 @@
 import { CANDIDATE_LETTERS, MAX_ARENA_MODELS, MIN_ARENA_MODELS } from './constants.js';
 import { getOaiSettings } from './curator-sync.js';
-import { recordArenaResult, saveExtensionSettings } from './settings.js';
+import {
+  adoptWinningPreset,
+  analyzeLineupPresets,
+  applyPresetOutputRegexes,
+  compileSlotGenerationRequest,
+  getActivePresetName,
+  getPresetObject,
+} from './preset-assembler.js';
+import {
+  dedupeArenaSlots,
+  normalizePresetName,
+  recordArenaResult,
+  saveExtensionSettings,
+} from './settings.js';
 import { classifyGenerationError, readChatCompletionResponse } from './sse-parser.js';
-import { injectDirectorNoteIntoMessages } from './director-note.js';
 
 /**
  * Mapping from SillyTavern `chat_completion_source` to its corresponding
@@ -284,6 +296,25 @@ export async function buildModelGenerationRequest({
         : 1024,
     stream,
     chat_completion_source: source,
+    ...(typeof cloned.top_p_openai === 'number' ? { top_p: cloned.top_p_openai } : {}),
+    ...(typeof cloned.top_k_openai === 'number' && cloned.top_k_openai > 0
+      ? { top_k: cloned.top_k_openai }
+      : {}),
+    ...(typeof cloned.min_p_openai === 'number' && cloned.min_p_openai > 0
+      ? { min_p: cloned.min_p_openai }
+      : {}),
+    ...(typeof cloned.repetition_penalty_openai === 'number' &&
+    cloned.repetition_penalty_openai !== 1
+      ? { repetition_penalty: cloned.repetition_penalty_openai }
+      : {}),
+    ...(typeof cloned.frequency_penalty_openai === 'number' &&
+    cloned.frequency_penalty_openai !== 0
+      ? { frequency_penalty: cloned.frequency_penalty_openai }
+      : {}),
+    ...(typeof cloned.presence_penalty_openai === 'number' &&
+    cloned.presence_penalty_openai !== 0
+      ? { presence_penalty: cloned.presence_penalty_openai }
+      : {}),
     ...(source === 'nanogpt'
       ? {
           nanogpt_provider: cloned.nanogpt_provider || '',
@@ -301,14 +332,15 @@ export async function buildModelGenerationRequest({
 /**
  * Construct native SillyTavern `swipes` + `swipe_info` fields for the winning Arena response.
  * Every successful candidate is preserved as a native swipe, with `swipe_id` pointing
- * to the chosen winner.
+ * to the chosen winner. Applies each custom preset's permanent AI_OUTPUT regexes when present,
+ * falling back to global `applyAiOutputRegex` for active-preset slots.
  */
 export async function buildSwipeCommitData({
   candidates,
   chosenCandidateId,
   source,
   characterName = 'Assistant',
-  regexTransform = applyAiOutputRegex,
+  regexTransform = null,
 }) {
   const successful = candidates.filter(
     (c) => c.status === 'done' && typeof c.content === 'string' && c.content.trim().length > 0,
@@ -324,8 +356,24 @@ export async function buildSwipeCommitData({
   const swipeInfo = [];
 
   for (const cand of successful) {
-    const processed = await regexTransform(cand.content);
+    let processed;
+    if (typeof regexTransform === 'function') {
+      processed = await regexTransform(cand.content, cand);
+    } else if (
+      cand.usesCustomPreset &&
+      Array.isArray(cand.presetObj?.extensions?.regex_scripts) &&
+      cand.presetObj.extensions.regex_scripts.length > 0
+    ) {
+      processed = applyPresetOutputRegexes(cand.content, {
+        presetObj: cand.presetObj,
+        forDisplayOnly: false,
+      });
+    } else {
+      processed = await applyAiOutputRegex(cand.content);
+    }
+
     const sendDate = new Date(cand.finishedAt || Date.now()).toISOString();
+    const effectivePreset = normalizePresetName(cand.effectivePresetName || cand.presetName) || '';
     swipes.push(processed);
     swipeInfo.push({
       send_date: sendDate,
@@ -336,12 +384,14 @@ export async function buildSwipeCommitData({
         model: cand.modelId,
         reasoning: cand.reasoning || '',
         arena_tier: cand.tier || 'unknown',
+        ...(effectivePreset ? { preset: effectivePreset } : {}),
       },
     });
   }
 
   const winner = successful[chosenIndex];
   const winnerSwipeInfo = swipeInfo[chosenIndex];
+  const winnerPreset = normalizePresetName(winner.effectivePresetName || winner.presetName) || '';
 
   const message = {
     name: characterName,
@@ -357,6 +407,7 @@ export async function buildSwipeCommitData({
       model: winner.modelId,
       reasoning: winner.reasoning || '',
       arena_tier: winner.tier || 'unknown',
+      ...(winnerPreset ? { preset: winnerPreset } : {}),
     },
   };
 
@@ -371,14 +422,18 @@ export async function buildSwipeCommitData({
 /**
  * Commit the chosen winner + all successful candidates as native swipes in `context.chat`,
  * persist via `await context.saveChat()`, update the UI cleanly without touching `#chat`
- * directly, and record Arena leaderboard stats.
+ * directly, record Arena leaderboard stats (model + combo), and optionally auto-adopt
+ * the winning preset in SillyTavern / TauriTavern.
  */
 export async function commitArenaWinner({
   runState,
   chosenCandidateId,
   context,
   settings,
-  regexTransform = applyAiOutputRegex,
+  openaiMod = null,
+  doc = globalThis.document,
+  regexTransform = null,
+  adoptPresetImpl = adoptWinningPreset,
 }) {
   const { message, chosenIndex, winner, successful } = await buildSwipeCommitData({
     candidates: runState.candidates,
@@ -439,28 +494,54 @@ export async function commitArenaWinner({
     await context.saveChat();
   }
 
-  // Record Arena Leaderboard stats
+  // Record Arena Leaderboard stats (both Model and Model+Preset combo)
   recordArenaResult(
     settings,
-    successful.map((c) => c.modelId),
-    winner.modelId,
+    successful.map((c) => ({
+      modelId: c.modelId,
+      presetName: normalizePresetName(c.effectivePresetName || c.presetName) || '',
+    })),
+    {
+      modelId: winner.modelId,
+      presetName: normalizePresetName(winner.effectivePresetName || winner.presetName) || '',
+    },
     Boolean(runState.wasBlind),
   );
   saveExtensionSettings(context);
+
+  // Auto-Adopt Winning Preset if enabled and winner used a different preset than active
+  const winnerPreset = normalizePresetName(winner.effectivePresetName || winner.presetName) || '';
+  const activeBefore =
+    normalizePresetName(runState.activePresetName) || getActivePresetName(context, openaiMod, doc);
+  let adoptedPreset = null;
+  if (
+    settings?.autoAdoptWinningPreset !== false &&
+    winnerPreset &&
+    winnerPreset !== activeBefore &&
+    typeof adoptPresetImpl === 'function'
+  ) {
+    const adoptRes = await adoptPresetImpl(winnerPreset, { context, openaiMod, doc });
+    if (adoptRes?.adopted) {
+      adoptedPreset = winnerPreset;
+    }
+  }
 
   return {
     winner,
     chosenIndex,
     otherCount: Math.max(0, successful.length - 1),
     message,
+    adoptedPreset,
   };
 }
 
 /**
- * Create and launch a true parallel multi-model Arena run (`2-4` concurrent models).
+ * Create and launch a true parallel multi-model / multi-preset Arena run (`2-4` concurrent slots).
+ * Supports both v2.1 `slots` (`[{ id, modelId, presetName }]`) and legacy `modelIds` (`string[]`).
  */
 export async function launchParallelArenaRun({
-  modelIds,
+  slots = null,
+  modelIds = null,
   catalogMap,
   settings,
   context,
@@ -472,54 +553,73 @@ export async function launchParallelArenaRun({
   directorNote = '',
   skipUserSubmit = false,
 }) {
-  const uniqueModels = [...new Set((modelIds || []).filter(Boolean))].slice(0, MAX_ARENA_MODELS);
-  if (uniqueModels.length < MIN_ARENA_MODELS) {
-    throw new Error(`Select at least ${MIN_ARENA_MODELS} models for Parallel Arena.`);
-  }
-
   const baseOai = getOaiSettings(context, openaiMod) || {};
   const source = baseOai.chat_completion_source || 'nanogpt';
+  const activePresetName = getActivePresetName(context, openaiMod, doc);
+
+  const rawSlots =
+    Array.isArray(slots) && slots.length > 0
+      ? slots
+      : Array.isArray(modelIds)
+        ? modelIds.map((m, idx) =>
+            typeof m === 'string'
+              ? { id: `slot-${idx}`, modelId: m, presetName: null }
+              : m,
+          )
+        : [];
+
+  const resolvedSlots = dedupeArenaSlots(rawSlots, activePresetName).slice(0, MAX_ARENA_MODELS);
+  if (resolvedSlots.length < MIN_ARENA_MODELS) {
+    throw new Error(`Select at least ${MIN_ARENA_MODELS} Arena slots to launch Parallel Arena.`);
+  }
 
   // Step 1: Submit user textarea text cleanly if non-empty (unless skipped for Arena Regen)
   const userSubmit = skipUserSubmit
     ? { submitted: false, text: '' }
     : await submitUserTextareaIfNeeded(context, doc);
 
-  // Step 2: Capture exact assembled messages via dryRun (with fallback)
-  let messages = await captureAssembledMessages({ context, openaiMod });
+  // Step 2: Capture baseline assembled messages ONCE via dryRun (warms World Info & extensionPrompts)
+  const baselineMessages = await captureAssembledMessages({ context, openaiMod });
 
-  // Step 2b: Inject ephemeral 1-turn Director Note if present, auto-clearing it after capture
+  // Step 2b: Consume ephemeral 1-turn Director Note once so it flows into EVERY slot
   const activeDirectorNote =
     typeof consumeDirectorNote === 'function'
       ? consumeDirectorNote()
       : String(directorNote || '').trim();
-  if (activeDirectorNote) {
-    messages = injectDirectorNoteIntoMessages(messages, activeDirectorNote, {
-      role: settings?.directorNoteRole || 'system',
-      depth: settings?.directorNoteDepth ?? 0,
-      mutate: false,
-    });
-  }
 
-  // Step 3: Initialize candidate state objects (shuffle display order in Blind Mode)
+  // Step 3: Analyze lineup presets & initialize candidate state objects (shuffle in Blind Mode)
   const runStartedAt = Date.now();
-  let orderedModels = [...uniqueModels];
+  const lineupAnalysis = analyzeLineupPresets(resolvedSlots, activePresetName);
+
+  let orderedSlots = [...resolvedSlots];
   if (settings?.blindMode) {
     // Fisher-Yates shuffle so slot A isn't always lineup index 0 in blind tests
-    for (let i = orderedModels.length - 1; i > 0; i--) {
+    for (let i = orderedSlots.length - 1; i > 0; i--) {
       const j = Math.floor(Math.random() * (i + 1));
-      [orderedModels[i], orderedModels[j]] = [orderedModels[j], orderedModels[i]];
+      [orderedSlots[i], orderedSlots[j]] = [orderedSlots[j], orderedSlots[i]];
     }
   }
 
-  const candidates = orderedModels.map((modelId, idx) => {
+  const candidates = orderedSlots.map((slot, idx) => {
+    const modelId = slot.modelId;
     const meta = catalogMap?.get(modelId) || null;
     const tier = meta?.tier || (source === 'nanogpt' ? 'payg' : 'external');
+    const requestedPreset = normalizePresetName(slot.presetName);
+    const effectivePresetName = requestedPreset || activePresetName || '';
+    const usesCustomPreset = Boolean(requestedPreset && requestedPreset !== activePresetName);
+    const presetObj = effectivePresetName ? getPresetObject(effectivePresetName, openaiMod) : null;
+
     return {
       id: `cand-${idx}-${Date.now().toString(36)}`,
+      slotId: slot.id,
       letter: CANDIDATE_LETTERS[idx] || String(idx + 1),
       modelId,
       modelName: meta?.name || modelId,
+      presetName: requestedPreset,
+      effectivePresetName,
+      usesCustomPreset,
+      presetObj,
+      companionWarning: lineupAnalysis.slotWarnings.get(slot.id) || null,
       tier,
       priceShort: meta?.priceShort || '',
       contextLabel: meta?.contextLabel || '',
@@ -538,6 +638,11 @@ export async function launchParallelArenaRun({
   const runState = {
     id: `arena-${runStartedAt.toString(36)}`,
     source,
+    activePresetName,
+    hasMixedPresets: lineupAnalysis.hasMixedPresets,
+    hasCustomPreset: lineupAnalysis.hasCustomOverride,
+    showDisplayRegexInfo: lineupAnalysis.showDisplayRegexInfo,
+    companionWarnings: lineupAnalysis.companionWarnings,
     startedAt: runStartedAt,
     finishedAt: null,
     submittedUserMessage: userSubmit.submitted,
@@ -576,22 +681,33 @@ export async function launchParallelArenaRun({
       ? context.getRequestHeaders()
       : { 'Content-Type': 'application/json' };
 
-  // Step 4: Fire all model requests simultaneously via Promise.allSettled
+  // Step 4: Fire all slot requests simultaneously via Promise.allSettled
   const promises = candidates.map(async (cand) => {
     cand.startedAt = Date.now();
     try {
-      const { generateData } = await buildModelGenerationRequest({
+      const compiled = await compileSlotGenerationRequest({
+        slot: { id: cand.slotId, modelId: cand.modelId, presetName: cand.presetName },
         modelId: cand.modelId,
         tier: cand.tier,
-        messages,
+        baselineMessages,
         baseOaiSettings: baseOai,
+        context,
         openaiMod,
+        buildRequestImpl: buildModelGenerationRequest,
+        doc,
+        directorNote: activeDirectorNote,
+        directorNoteRole: settings?.directorNoteRole || 'system',
+        directorNoteDepth: settings?.directorNoteDepth ?? 0,
       });
+
+      if (compiled.presetObj && !cand.presetObj) {
+        cand.presetObj = compiled.presetObj;
+      }
 
       const response = await fetchImpl('/api/backends/chat-completions/generate', {
         method: 'POST',
         headers,
-        body: JSON.stringify(generateData),
+        body: JSON.stringify(compiled.generateData),
         signal: cand.abortController.signal,
       });
 

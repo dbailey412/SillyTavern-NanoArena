@@ -1,6 +1,18 @@
 import { computeCatalogCounts } from './catalog.js';
-import { DEFAULT_REVISE_HELPER_MODEL_ID, MIN_ARENA_MODELS } from './constants.js';
-import { saveExtensionSettings } from './settings.js';
+import { DEFAULT_REVISE_HELPER_MODEL_ID, MAX_ARENA_MODELS, MIN_ARENA_MODELS } from './constants.js';
+import {
+  DISPLAY_REGEX_INFO_TEXT,
+  analyzeLineupPresets,
+  getActivePresetName,
+  listAvailablePresets,
+} from './preset-assembler.js';
+import {
+  addArenaSlot,
+  getArenaSlots,
+  removeArenaSlot,
+  saveExtensionSettings,
+  updateArenaSlotPreset,
+} from './settings.js';
 
 function escapeHtml(str) {
   return String(str ?? '')
@@ -41,7 +53,7 @@ export function createSettingsUiController({
     settingsPanelEl.setAttribute('data-sna-component', 'settings-panel');
     settingsPanelEl.innerHTML = `
       <div class="inline-drawer-toggle inline-drawer-header sna-drawer-header">
-        <b>⚔️ NanoGPT Curator &amp; Arena v2.0</b>
+        <b>⚔️ NanoGPT Curator &amp; Arena v2.1</b>
         <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
       </div>
       <div class="inline-drawer-content sna-drawer-content" data-sna-slot="settings-content"></div>
@@ -65,9 +77,44 @@ export function createSettingsUiController({
       else if (action === 'open-revise') onOpenRevise?.();
       else if (action === 'open-stitch') onOpenStitch?.();
       else if (action === 'remove-legacy-gg') onRemoveLegacyGuidedGenerations?.(true);
+      else if (action === 'settings-add-same') {
+        const { settings, context, openaiMod } = getState();
+        const activePreset = getActivePresetName(context, openaiMod, doc);
+        addArenaSlot(settings, {
+          modelId: btn.dataset.snaModelId,
+          presetName: null,
+          activePresetName: activePreset,
+          availablePresets: listAvailablePresets(openaiMod, doc),
+        });
+        saveExtensionSettings(context);
+        onSettingsChanged?.();
+        renderAll();
+      } else if (action === 'settings-remove-slot') {
+        const { settings, context } = getState();
+        removeArenaSlot(settings, btn.dataset.snaSlotId);
+        saveExtensionSettings(context);
+        onSettingsChanged?.();
+        renderAll();
+      }
     });
 
     settingsPanelEl.addEventListener('change', (event) => {
+      const slotPresetSel = event.target.closest('[data-sna-settings-slot-preset]');
+      if (slotPresetSel) {
+        const { settings, context, openaiMod } = getState();
+        const activePreset = getActivePresetName(context, openaiMod, doc);
+        updateArenaSlotPreset(
+          settings,
+          slotPresetSel.dataset.snaSettingsSlotPreset,
+          slotPresetSel.value || null,
+          activePreset,
+        );
+        saveExtensionSettings(context);
+        onSettingsChanged?.();
+        renderAll();
+        return;
+      }
+
       const input = event.target.closest('[data-sna-setting]');
       if (!input) return;
       const { settings, context } = getState();
@@ -99,11 +146,69 @@ export function createSettingsUiController({
     const slot = settingsPanelEl.querySelector('[data-sna-slot="settings-content"]');
     if (!slot) return;
 
-    const { catalogModels, settings } = getState();
+    const { catalogModels, catalogMap, settings, context, openaiMod } = getState();
     const counts = computeCatalogCounts(catalogModels, settings);
-    const lineupCount = settings.arenaModels?.length || 0;
+    const activePreset = getActivePresetName(context, openaiMod, doc);
+    const availablePresets = listAvailablePresets(openaiMod, doc);
+    const slots = getArenaSlots(settings, activePreset);
+    const lineupCount = slots.length;
+    const analysis = analyzeLineupPresets(slots, activePreset);
     const subModels = (catalogModels || []).filter((m) => m.tier === 'sub').slice(0, 80);
     const helperId = settings.reviseHelperModelId || DEFAULT_REVISE_HELPER_MODEL_ID;
+    const activeLabel = activePreset
+      ? `★ Use Active Preset (${activePreset})`
+      : '★ Use Active Preset';
+
+    const slotsHtml =
+      slots.length > 0
+        ? `
+        <div class="sna-settings-slots-box">
+          <div class="sna-muted">Armed Arena Slots (${slots.length}/${MAX_ARENA_MODELS}):</div>
+          ${slots
+            .map((s, idx) => {
+              const meta = catalogMap.get(s.modelId);
+              const warn = analysis.slotWarnings.get(s.id);
+              const opts = [
+                `<option value="" ${!s.presetName ? 'selected' : ''}>${escapeHtml(activeLabel)}</option>`,
+                ...availablePresets.map(
+                  (pName) =>
+                    `<option value="${escapeHtml(pName)}" ${s.presetName === pName ? 'selected' : ''}>${escapeHtml(pName)}</option>`,
+                ),
+              ].join('');
+              return `
+                <div class="sna-slot-row sna-slot-row-compact">
+                  <div class="sna-slot-row-info">
+                    <span class="sna-slot-num">#${idx + 1}</span>
+                    <span class="sna-slot-model-name">${escapeHtml(meta?.name || s.modelId)}</span>
+                    ${warn ? `<span class="sna-badge sna-badge-warn" title="${escapeHtml(warn.message)}">⚠️</span>` : ''}
+                  </div>
+                  <div class="sna-slot-row-controls">
+                    <select class="sna-select-compact" data-sna-settings-slot-preset="${escapeHtml(s.id)}">${opts}</select>
+                    ${
+                      slots.length < MAX_ARENA_MODELS
+                        ? `<button type="button" class="sna-btn sna-btn-xs sna-btn-ghost" data-sna-settings-action="settings-add-same" data-sna-model-id="${escapeHtml(s.modelId)}" title="Add same model to compare presets">+ Same</button>`
+                        : ''
+                    }
+                    <button type="button" class="sna-slot-x" data-sna-settings-action="settings-remove-slot" data-sna-slot-id="${escapeHtml(s.id)}" aria-label="Remove slot">×</button>
+                  </div>
+                </div>
+              `;
+            })
+            .join('')}
+          ${analysis.companionWarnings
+            .map(
+              (w) =>
+                `<div class="sna-callout sna-callout-warn">${escapeHtml(w.message)}</div>`,
+            )
+            .join('')}
+          ${
+            analysis.showDisplayRegexInfo
+              ? `<div class="sna-callout sna-callout-info">ℹ️ ${escapeHtml(DISPLAY_REGEX_INFO_TEXT)}</div>`
+              : ''
+          }
+        </div>
+      `
+        : '';
 
     slot.innerHTML = `
       <div class="sna-settings-summary">
@@ -120,6 +225,8 @@ export function createSettingsUiController({
         <button type="button" class="sna-btn sna-btn-ghost" data-sna-settings-action="open-leaderboard">🏆 Leaderboard</button>
         <button type="button" class="sna-btn sna-btn-ghost" data-sna-settings-action="refresh-catalog">↻ Refresh</button>
       </div>
+
+      ${slotsHtml}
 
       <div class="sna-settings-checks">
         <label class="sna-check-row">
@@ -148,7 +255,11 @@ export function createSettingsUiController({
         </label>
         <label class="sna-check-row">
           <input type="checkbox" data-sna-setting="blindMode" ${settings.blindMode ? 'checked' : ''} />
-          <span>Blind Taste-Test Mode (hide model names until picked or revealed)</span>
+          <span>Blind Taste-Test Mode (hide model &amp; preset names until picked or revealed)</span>
+        </label>
+        <label class="sna-check-row">
+          <input type="checkbox" data-sna-setting="autoAdoptWinningPreset" ${settings.autoAdoptWinningPreset !== false ? 'checked' : ''} />
+          <span>Switch active TauriTavern preset to Arena winner automatically</span>
         </label>
         <label class="sna-check-row">
           <input type="checkbox" data-sna-setting="autoRemoveGuidedGenerations" ${settings.autoRemoveGuidedGenerations ? 'checked' : ''} />

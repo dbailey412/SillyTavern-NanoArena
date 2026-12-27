@@ -1452,3 +1452,184 @@
   border-color: rgba(167, 139, 250, 0.65);
   color: #ede9fe;
 }
+
+
+/* ==========================================================================
+   v2.1.0 Additions — Per-Slot Presets, Preset Arena & Contextual Disclaimers
+   ========================================================================== */
+
+.sna-badge-preset {
+  background: rgba(139, 92, 246, 0.22);
+  color: #ddd6fe;
+  border: 1px solid rgba(167, 139, 250, 0.52);
+}
+
+.sna-badge-warn {
+  background: rgba(245, 158, 11, 0.22);
+  color: #fde68a;
+  border: 1px solid rgba(245, 158, 11, 0.58);
+}
+
+.sna-arena-slots-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.sna-slot-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: 9px;
+  background: rgba(15, 23, 42, 0.62);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+.sna-slot-row-compact {
+  padding: 5px 7px;
+}
+
+.sna-slot-row-info {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 140px;
+}
+
+.sna-slot-num {
+  font-size: 11px;
+  font-weight: 800;
+  color: #93c5fd;
+  flex-shrink: 0;
+}
+
+.sna-slot-model-name {
+  font-size: 12px;
+  font-weight: 700;
+  color: #f1f5f9;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sna-slot-row-controls {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.sna-slot-preset-select {
+  max-width: 190px;
+  min-height: 36px;
+}
+
+.sna-preset-builder {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 9px 10px;
+  border-radius: 10px;
+  background: rgba(88, 28, 135, 0.18);
+  border: 1px solid rgba(167, 139, 250, 0.5);
+}
+
+.sna-preset-builder-head,
+.sna-preset-builder-row,
+.sna-preset-builder-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.sna-preset-builder-select {
+  flex: 1 1 180px;
+  min-height: 36px;
+}
+
+.sna-preset-builder-checks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-height: 120px;
+  overflow-y: auto;
+}
+
+.sna-callout {
+  padding: 7px 10px;
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 1.42;
+}
+
+.sna-callout-warn {
+  background: rgba(245, 158, 11, 0.15);
+  border: 1px solid rgba(245, 158, 11, 0.48);
+  color: #fef3c7;
+}
+
+.sna-callout-info {
+  background: rgba(56, 189, 248, 0.13);
+  border: 1px solid rgba(56, 189, 248, 0.42);
+  color: #bae6fd;
+}
+
+.sna-arena-drawer-footer {
+  flex: 0 0 auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  padding: 8px 12px;
+  background: #121929;
+  border-top: 1px solid rgba(255, 255, 255, 0.12);
+  font-size: 12px;
+}
+
+.sna-arena-adopt-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-weight: 600;
+  color: #e2e8f0;
+  cursor: pointer;
+}
+
+.sna-arena-footer-note {
+  color: #94a3b8;
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+.sna-stitch-tip-banner {
+  flex: 0 0 auto;
+  padding: 7px 12px;
+  background: rgba(56, 189, 248, 0.13);
+  border-bottom: 1px solid rgba(56, 189, 248, 0.35);
+  color: #bae6fd;
+  font-size: 12px;
+  line-height: 1.38;
+}
+
+.sna-settings-slots-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.sna-lb-section-title {
+  margin: 10px 0 6px;
+  font-size: 12px;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: #94a3b8;
+}

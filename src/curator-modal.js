@@ -6,14 +6,26 @@ import {
 import { MAX_ARENA_MODELS, MIN_ARENA_MODELS } from './constants.js';
 import { getOaiSettings } from './curator-sync.js';
 import {
+  DISPLAY_REGEX_INFO_TEXT,
+  analyzeLineupPresets,
+  getActivePresetName,
+  listAvailablePresets,
+} from './preset-assembler.js';
+import {
+  addArenaSlot,
   applyArenaPreset,
   deleteArenaPreset,
+  getArenaSlots,
+  getComboLeaderboardRows,
   getLeaderboardRows,
+  removeArenaSlot,
   saveArenaPreset,
   saveExtensionSettings,
+  setArenaSlots,
   toggleArenaModel,
   toggleFavorite,
   toggleHidden,
+  updateArenaSlotPreset,
 } from './settings.js';
 
 function escapeHtml(str) {
@@ -37,6 +49,11 @@ export function createCuratorModalController({
   let activeTab = 'all'; // 'all' | 'sub' | 'payg' | 'favorites' | 'hidden' | 'leaderboard'
   let searchQuery = '';
   let showHiddenInSearch = false;
+
+  // Quick "🎭 Preset Arena (1 Model × N Presets)" builder state
+  let presetBuilderOpen = false;
+  let presetBuilderModelId = '';
+  let presetBuilderSelected = new Set();
 
   function ensureModal() {
     if (backdropEl && backdropEl.isConnected) return backdropEl;
@@ -97,7 +114,9 @@ export function createCuratorModalController({
 
     backdropEl.addEventListener('change', (event) => {
       const target = event.target;
-      const { settings, context } = getState();
+      const { settings, context, openaiMod } = getState();
+      const activePreset = getActivePresetName(context, openaiMod, doc);
+
       if (target.matches('[data-sna-toggle]')) {
         const key = target.dataset.snaToggle;
         if (key === 'showHiddenInSearch') {
@@ -119,10 +138,34 @@ export function createCuratorModalController({
           renderAll();
         }
       } else if (target.matches('[data-sna-role="preset-select"]')) {
-        applyArenaPreset(settings, target.value);
+        applyArenaPreset(settings, target.value, activePreset);
         saveExtensionSettings(context);
         onSettingsChanged?.();
         renderAll();
+      } else if (target.matches('[data-sna-role="slot-preset-select"]')) {
+        const slotId = target.dataset.snaSlotId;
+        const val = target.value || null;
+        const res = updateArenaSlotPreset(settings, slotId, val, activePreset);
+        if (res.updated) {
+          saveExtensionSettings(context);
+          onSettingsChanged?.();
+        }
+        renderArenaBar();
+      } else if (target.matches('[data-sna-role="preset-builder-model"]')) {
+        presetBuilderModelId = target.value || '';
+        updatePresetBuilderFooter();
+      } else if (target.matches('[data-sna-role="preset-builder-check"]')) {
+        const pName = target.value;
+        if (target.checked) {
+          if (presetBuilderSelected.size < MAX_ARENA_MODELS) {
+            presetBuilderSelected.add(pName);
+          } else {
+            target.checked = false;
+          }
+        } else {
+          presetBuilderSelected.delete(pName);
+        }
+        updatePresetBuilderFooter();
       }
     });
 
@@ -135,12 +178,47 @@ export function createCuratorModalController({
     return backdropEl;
   }
 
+  function updatePresetBuilderFooter() {
+    if (!backdropEl) return;
+    const countEl = backdropEl.querySelector('[data-sna-role="preset-builder-count"]');
+    const selectedCount = presetBuilderSelected.size;
+    if (countEl) {
+      countEl.textContent = `${selectedCount}/${MAX_ARENA_MODELS} presets chosen`;
+    }
+    const disabled = !(presetBuilderModelId && selectedCount >= MIN_ARENA_MODELS);
+    for (const action of ['apply-preset-builder', 'run-preset-builder']) {
+      const b = backdropEl.querySelector(`button[data-sna-modal-action="${action}"]`);
+      if (b) b.disabled = disabled;
+    }
+  }
+
+  function initPresetBuilderDefaults() {
+    const { catalogModels, settings, context, openaiMod } = getState();
+    const oai = getOaiSettings(context, openaiMod);
+    const activeModelId =
+      oai?.nanogpt_model ||
+      getArenaSlots(settings)[0]?.modelId ||
+      catalogModels[0]?.id ||
+      '';
+    if (!presetBuilderModelId) {
+      presetBuilderModelId = activeModelId;
+    }
+    const available = listAvailablePresets(openaiMod, doc);
+    if (presetBuilderSelected.size === 0 && available.length > 0) {
+      for (const name of available.slice(0, Math.min(3, available.length))) {
+        presetBuilderSelected.add(name);
+      }
+    }
+  }
+
   function handleAction(btn) {
     const action = btn.dataset.snaModalAction;
     const modelId = btn.dataset.snaModelId || '';
+    const slotId = btn.dataset.snaSlotId || '';
     const { catalogModels, settings, context, openaiMod } = getState();
     const oai = getOaiSettings(context, openaiMod);
     const activeModelId = oai?.nanogpt_model || '';
+    const activePreset = getActivePresetName(context, openaiMod, doc);
 
     if (action === 'close') {
       close();
@@ -175,17 +253,64 @@ export function createCuratorModalController({
       return;
     }
     if (action === 'arena-toggle' && modelId) {
-      toggleArenaModel(settings, modelId);
+      toggleArenaModel(settings, modelId, activePreset);
+      saveExtensionSettings(context);
+      onSettingsChanged?.();
+      renderAll();
+      return;
+    }
+    if (action === 'arena-add-same' && modelId) {
+      const available = listAvailablePresets(openaiMod, doc);
+      addArenaSlot(settings, {
+        modelId,
+        presetName: null,
+        activePresetName: activePreset,
+        availablePresets: available,
+      });
+      saveExtensionSettings(context);
+      onSettingsChanged?.();
+      renderAll();
+      return;
+    }
+    if (action === 'arena-remove-slot' && slotId) {
+      removeArenaSlot(settings, slotId);
       saveExtensionSettings(context);
       onSettingsChanged?.();
       renderAll();
       return;
     }
     if (action === 'arena-remove' && modelId) {
-      toggleArenaModel(settings, modelId);
+      toggleArenaModel(settings, modelId, activePreset);
       saveExtensionSettings(context);
       onSettingsChanged?.();
       renderAll();
+      return;
+    }
+    if (action === 'toggle-preset-builder') {
+      presetBuilderOpen = !presetBuilderOpen;
+      if (presetBuilderOpen) initPresetBuilderDefaults();
+      renderArenaBar();
+      return;
+    }
+    if (action === 'apply-preset-builder' || action === 'run-preset-builder') {
+      const chosenPresets = [...presetBuilderSelected].slice(0, MAX_ARENA_MODELS);
+      if (presetBuilderModelId && chosenPresets.length >= MIN_ARENA_MODELS) {
+        const nextSlots = chosenPresets.map((pName, idx) => ({
+          id: `pa-slot-${idx}-${Date.now().toString(36)}`,
+          modelId: presetBuilderModelId,
+          presetName: pName === activePreset ? null : pName,
+        }));
+        setArenaSlots(settings, nextSlots, activePreset);
+        saveExtensionSettings(context);
+        onSettingsChanged?.();
+        presetBuilderOpen = false;
+        if (action === 'run-preset-builder') {
+          close();
+          onLaunchArena?.();
+          return;
+        }
+        renderAll();
+      }
       return;
     }
     if (action === 'arena-launch') {
@@ -196,7 +321,7 @@ export function createCuratorModalController({
     if (action === 'preset-save') {
       const name = globalThis.prompt?.('Save Arena lineup preset name:', 'My Trio');
       if (name && name.trim()) {
-        saveArenaPreset(settings, name.trim(), settings.arenaModels);
+        saveArenaPreset(settings, name.trim(), getArenaSlots(settings, activePreset));
         saveExtensionSettings(context);
         onSettingsChanged?.();
         renderArenaBar();
@@ -237,10 +362,31 @@ export function createCuratorModalController({
     }
     if (action === 'clear-leaderboard') {
       settings.leaderboard = {};
+      settings.comboLeaderboard = {};
       saveExtensionSettings(context);
       onSettingsChanged?.();
       renderList();
     }
+  }
+
+  function buildPresetSelectOptionsHtml(availablePresets, selectedPresetName, activePresetName) {
+    const activeLabel = activePresetName
+      ? `★ Use Active Preset (${activePresetName})`
+      : '★ Use Active Preset';
+    const options = [
+      `<option value="" ${!selectedPresetName ? 'selected' : ''}>${escapeHtml(activeLabel)}</option>`,
+    ];
+    for (const pName of availablePresets) {
+      options.push(
+        `<option value="${escapeHtml(pName)}" ${selectedPresetName === pName ? 'selected' : ''}>${escapeHtml(pName)}</option>`,
+      );
+    }
+    if (selectedPresetName && !availablePresets.includes(selectedPresetName)) {
+      options.push(
+        `<option value="${escapeHtml(selectedPresetName)}" selected>${escapeHtml(selectedPresetName)}</option>`,
+      );
+    }
+    return options.join('');
   }
 
   function renderArenaBar() {
@@ -248,20 +394,127 @@ export function createCuratorModalController({
     const slot = backdropEl.querySelector('[data-sna-slot="arena-bar"]');
     if (!slot) return;
 
-    const { catalogMap, settings } = getState();
-    const lineup = settings.arenaModels || [];
-    const canLaunch = lineup.length >= MIN_ARENA_MODELS;
+    const { catalogModels, catalogMap, settings, context, openaiMod } = getState();
+    const activePreset = getActivePresetName(context, openaiMod, doc);
+    const availablePresets = listAvailablePresets(openaiMod, doc);
+    const slots = getArenaSlots(settings, activePreset);
+    const canLaunch = slots.length >= MIN_ARENA_MODELS;
+    const analysis = analyzeLineupPresets(slots, activePreset);
+    const arenaFull = slots.length >= MAX_ARENA_MODELS;
+
+    let presetBuilderHtml = '';
+    if (presetBuilderOpen) {
+      const oai = getOaiSettings(context, openaiMod);
+      const activeModelId = oai?.nanogpt_model || '';
+      const favSet = new Set(settings.favorites || []);
+      const modelOptions = [];
+      const seenModelIds = new Set();
+      const pushModelOpt = (id, label) => {
+        if (!id || seenModelIds.has(id)) return;
+        seenModelIds.add(id);
+        modelOptions.push({ id, label });
+      };
+      if (activeModelId) {
+        const activeMeta = catalogMap.get(activeModelId);
+        pushModelOpt(activeModelId, `★ Active: ${activeMeta?.name || activeModelId}`);
+      }
+      for (const m of catalogModels || []) {
+        if (favSet.has(m.id)) pushModelOpt(m.id, `★ ${m.name} (${m.tier.toUpperCase()})`);
+      }
+      for (const m of (catalogModels || []).slice(0, 60)) {
+        pushModelOpt(m.id, `${m.name} (${m.tier.toUpperCase()})`);
+      }
+      if (presetBuilderModelId && !seenModelIds.has(presetBuilderModelId)) {
+        pushModelOpt(presetBuilderModelId, presetBuilderModelId);
+      }
+
+      const selectedCount = presetBuilderSelected.size;
+      presetBuilderHtml = `
+        <div class="sna-preset-builder" data-sna-role="preset-builder">
+          <div class="sna-preset-builder-head">
+            <strong>🎭 Preset Arena (1 Model × 2–4 Presets)</strong>
+            <button type="button" class="sna-btn sna-btn-xs sna-btn-ghost" data-sna-modal-action="toggle-preset-builder">✕</button>
+          </div>
+          <div class="sna-preset-builder-row">
+            <label class="sna-muted" for="sna_preset_builder_model">Model:</label>
+            <select id="sna_preset_builder_model" class="sna-select-compact sna-preset-builder-select" data-sna-role="preset-builder-model">
+              ${modelOptions
+                .map(
+                  (opt) =>
+                    `<option value="${escapeHtml(opt.id)}" ${opt.id === presetBuilderModelId ? 'selected' : ''}>${escapeHtml(opt.label)}</option>`,
+                )
+                .join('')}
+            </select>
+          </div>
+          <div class="sna-preset-builder-checks">
+            ${
+              availablePresets.length === 0
+                ? `<span class="sna-muted">No Chat Completion presets detected yet.</span>`
+                : availablePresets
+                    .map((pName) => {
+                      const checked = presetBuilderSelected.has(pName);
+                      return `
+                        <label class="sna-chip-check">
+                          <input
+                            type="checkbox"
+                            data-sna-role="preset-builder-check"
+                            value="${escapeHtml(pName)}"
+                            ${checked ? 'checked' : ''}
+                          />
+                          <span>${escapeHtml(pName)}</span>
+                        </label>
+                      `;
+                    })
+                    .join('')
+            }
+          </div>
+          <div class="sna-preset-builder-actions">
+            <span class="sna-muted" data-sna-role="preset-builder-count">${selectedCount}/${MAX_ARENA_MODELS} presets chosen</span>
+            <button
+              type="button"
+              class="sna-btn sna-btn-xs"
+              data-sna-modal-action="apply-preset-builder"
+              ${presetBuilderModelId && selectedCount >= MIN_ARENA_MODELS ? '' : 'disabled'}
+            >Apply Slots</button>
+            <button
+              type="button"
+              class="sna-btn sna-btn-xs sna-btn-primary"
+              data-sna-modal-action="run-preset-builder"
+              ${presetBuilderModelId && selectedCount >= MIN_ARENA_MODELS ? '' : 'disabled'}
+            >⚔️ Run Preset Arena</button>
+          </div>
+        </div>
+      `;
+    }
+
+    const warningsHtml = analysis.companionWarnings
+      .map(
+        (w) => `
+        <div class="sna-callout sna-callout-warn" data-sna-role="companion-warning" data-sna-warn-kind="${escapeHtml(w.kind)}">
+          ${escapeHtml(w.message)}
+        </div>
+      `,
+      )
+      .join('');
+
+    const displayRegexInfoHtml = analysis.showDisplayRegexInfo
+      ? `
+        <div class="sna-callout sna-callout-info" data-sna-role="display-regex-info">
+          ℹ️ ${escapeHtml(DISPLAY_REGEX_INFO_TEXT)}
+        </div>
+      `
+      : '';
 
     slot.innerHTML = `
       <div class="sna-arena-bar-top">
         <div class="sna-arena-bar-label">
-          <strong>⚔️ Arena Lineup (${lineup.length}/${MAX_ARENA_MODELS})</strong>
+          <strong>⚔️ Arena Lineup (${slots.length}/${MAX_ARENA_MODELS})</strong>
           <select class="sna-select-compact" data-sna-role="preset-select" aria-label="Arena lineup preset">
             ${settings.arenaPresets
-              .map(
-                (p) =>
-                  `<option value="${escapeHtml(p.id)}" ${p.id === settings.activePresetId ? 'selected' : ''}>${escapeHtml(p.name)} (${p.models.length})</option>`,
-              )
+              .map((p) => {
+                const count = p.slots?.length || p.models?.length || 0;
+                return `<option value="${escapeHtml(p.id)}" ${p.id === settings.activePresetId ? 'selected' : ''}>${escapeHtml(p.name)} (${count})</option>`;
+              })
               .join('')}
           </select>
           <button type="button" class="sna-btn sna-btn-xs" data-sna-modal-action="preset-save" title="Save current lineup as preset">Save</button>
@@ -270,6 +523,12 @@ export function createCuratorModalController({
               ? `<button type="button" class="sna-btn sna-btn-xs sna-btn-ghost" data-sna-modal-action="preset-delete" title="Delete selected preset">🗑</button>`
               : ''
           }
+          <button
+            type="button"
+            class="sna-btn sna-btn-xs ${presetBuilderOpen ? 'sna-btn-accent' : ''}"
+            data-sna-modal-action="toggle-preset-builder"
+            title="Compare 2–4 presets on a single model"
+          >🎭 Preset Arena</button>
         </div>
         <div class="sna-arena-bar-controls">
           <label class="sna-chip-check">
@@ -284,24 +543,69 @@ export function createCuratorModalController({
           >⚔️ Run Arena</button>
         </div>
       </div>
-      <div class="sna-arena-slots">
+
+      ${presetBuilderHtml}
+
+      <div class="sna-arena-slots-list" data-sna-role="arena-slots-list">
         ${
-          lineup.length === 0
-            ? `<span class="sna-muted">Tap <strong>+ Arena</strong> on 2–4 models below to arm Parallel Arena.</span>`
-            : lineup
-                .map((id) => {
-                  const meta = catalogMap.get(id);
-                  const tierIcon = meta?.tier === 'sub' ? '🟢' : '🟡';
+          slots.length === 0
+            ? `<span class="sna-muted">Tap <strong>+ Arena</strong> on 2–4 models below, or tap <strong>🎭 Preset Arena</strong> to compare presets on 1 model.</span>`
+            : slots
+                .map((s, idx) => {
+                  const meta = catalogMap.get(s.modelId);
+                  const tierBadge =
+                    meta?.tier === 'sub'
+                      ? '<span class="sna-badge sna-badge-sub">🟢 SUB</span>'
+                      : '<span class="sna-badge sna-badge-payg">🟡 PAYG</span>';
+                  const warn = analysis.slotWarnings.get(s.id);
+                  const presetOptsHtml = buildPresetSelectOptionsHtml(
+                    availablePresets,
+                    s.presetName,
+                    activePreset,
+                  );
                   return `
-                    <span class="sna-slot-chip">
-                      <span>${tierIcon} ${escapeHtml(meta?.name || id)}</span>
-                      <button type="button" class="sna-slot-x" data-sna-modal-action="arena-remove" data-sna-model-id="${escapeHtml(id)}" aria-label="Remove from Arena">×</button>
-                    </span>
+                    <div class="sna-slot-row" data-sna-slot-row="${escapeHtml(s.id)}">
+                      <div class="sna-slot-row-info">
+                        <span class="sna-slot-num">#${idx + 1}</span>
+                        ${tierBadge}
+                        <span class="sna-slot-model-name" title="${escapeHtml(s.modelId)}">${escapeHtml(meta?.name || s.modelId)}</span>
+                        ${warn ? `<span class="sna-badge sna-badge-warn" title="${escapeHtml(warn.message)}">⚠️</span>` : ''}
+                      </div>
+                      <div class="sna-slot-row-controls">
+                        <select
+                          class="sna-select-compact sna-slot-preset-select"
+                          data-sna-role="slot-preset-select"
+                          data-sna-slot-id="${escapeHtml(s.id)}"
+                          aria-label="Preset for Slot ${idx + 1}"
+                        >${presetOptsHtml}</select>
+                        ${
+                          !arenaFull
+                            ? `<button
+                                type="button"
+                                class="sna-btn sna-btn-xs sna-btn-ghost"
+                                data-sna-modal-action="arena-add-same"
+                                data-sna-model-id="${escapeHtml(s.modelId)}"
+                                title="Add same model again to compare another preset"
+                              >+ Same Model</button>`
+                            : ''
+                        }
+                        <button
+                          type="button"
+                          class="sna-slot-x"
+                          data-sna-modal-action="arena-remove-slot"
+                          data-sna-slot-id="${escapeHtml(s.id)}"
+                          aria-label="Remove Slot ${idx + 1}"
+                        >×</button>
+                      </div>
+                    </div>
                   `;
                 })
                 .join('')
         }
       </div>
+
+      ${warningsHtml}
+      ${displayRegexInfoHtml}
     `;
   }
 
@@ -344,7 +648,7 @@ export function createCuratorModalController({
     if (togglesSlot) {
       if (activeTab === 'leaderboard') {
         togglesSlot.innerHTML = `
-          <span class="sna-muted">Tracks models you pick most often across Arena rounds (including Blind Taste-Tests).</span>
+          <span class="sna-muted">Tracks models and Model × Preset combos you pick most often (including Blind Taste-Tests).</span>
           <button type="button" class="sna-btn sna-btn-xs sna-btn-ghost" data-sna-modal-action="clear-leaderboard">Reset Stats</button>
         `;
       } else {
@@ -382,45 +686,87 @@ export function createCuratorModalController({
   function renderLeaderboard(listSlot) {
     const { settings, catalogMap } = getState();
     const rows = getLeaderboardRows(settings);
-    if (rows.length === 0) {
+    const comboRows = getComboLeaderboardRows(settings);
+
+    if (rows.length === 0 && comboRows.length === 0) {
       listSlot.innerHTML = `
         <div class="sna-empty-state">
           <p>No Arena rounds recorded yet.</p>
-          <p class="sna-muted">Run a Parallel Arena comparison and pick a winner to build your personal RP leaderboard.</p>
+          <p class="sna-muted">Run a Parallel Arena or Preset Arena comparison and pick a winner to build your personal RP leaderboard.</p>
         </div>
       `;
       return;
     }
 
-    listSlot.innerHTML = `
-      <div class="sna-leaderboard">
-        ${rows
-          .map((row, idx) => {
-            const meta = catalogMap.get(row.modelId);
-            const pct = Math.round(row.winRate * 100);
-            const tierBadge =
-              meta?.tier === 'sub'
-                ? '<span class="sna-badge sna-badge-sub">SUB</span>'
-                : meta?.tier === 'payg'
-                  ? '<span class="sna-badge sna-badge-payg">PAYG</span>'
-                  : '';
-            return `
-              <div class="sna-lb-row">
-                <div class="sna-lb-rank">#${idx + 1}</div>
-                <div class="sna-lb-main">
-                  <div class="sna-lb-name">${escapeHtml(meta?.name || row.modelId)} ${tierBadge}</div>
-                  <div class="sna-lb-id">${escapeHtml(row.modelId)}</div>
+    const modelSection =
+      rows.length > 0
+        ? `
+        <div class="sna-lb-section-title">Models</div>
+        <div class="sna-leaderboard">
+          ${rows
+            .map((row, idx) => {
+              const meta = catalogMap.get(row.modelId);
+              const pct = Math.round(row.winRate * 100);
+              const tierBadge =
+                meta?.tier === 'sub'
+                  ? '<span class="sna-badge sna-badge-sub">SUB</span>'
+                  : meta?.tier === 'payg'
+                    ? '<span class="sna-badge sna-badge-payg">PAYG</span>'
+                    : '';
+              const presetBadge = row.lastWinningPreset
+                ? `<span class="sna-badge sna-badge-preset">🎭 ${escapeHtml(row.lastWinningPreset)}</span>`
+                : '';
+              return `
+                <div class="sna-lb-row">
+                  <div class="sna-lb-rank">#${idx + 1}</div>
+                  <div class="sna-lb-main">
+                    <div class="sna-lb-name">${escapeHtml(meta?.name || row.modelId)} ${tierBadge} ${presetBadge}</div>
+                    <div class="sna-lb-id">${escapeHtml(row.modelId)}</div>
+                  </div>
+                  <div class="sna-lb-stats">
+                    <strong>${row.wins}W / ${row.appearances}R</strong>
+                    <span>${pct}% win${row.blindWins > 0 ? ` · ${row.blindWins} blind` : ''}</span>
+                  </div>
                 </div>
-                <div class="sna-lb-stats">
-                  <strong>${row.wins}W / ${row.appearances}R</strong>
-                  <span>${pct}% win${row.blindWins > 0 ? ` · ${row.blindWins} blind` : ''}</span>
+              `;
+            })
+            .join('')}
+        </div>
+      `
+        : '';
+
+    const comboSection =
+      comboRows.length > 0
+        ? `
+        <div class="sna-lb-section-title">🎭 Model × Preset Combos</div>
+        <div class="sna-leaderboard">
+          ${comboRows
+            .map((row, idx) => {
+              const meta = catalogMap.get(row.modelId);
+              const pct = Math.round(row.winRate * 100);
+              return `
+                <div class="sna-lb-row">
+                  <div class="sna-lb-rank">#${idx + 1}</div>
+                  <div class="sna-lb-main">
+                    <div class="sna-lb-name">
+                      ${escapeHtml(meta?.name || row.modelId)}
+                      <span class="sna-badge sna-badge-preset">Preset: ${escapeHtml(row.presetName)}</span>
+                    </div>
+                    <div class="sna-lb-id">${escapeHtml(row.modelId)}</div>
+                  </div>
+                  <div class="sna-lb-stats">
+                    <strong>${row.wins}W / ${row.appearances}R</strong>
+                    <span>${pct}% win${row.blindWins > 0 ? ` · ${row.blindWins} blind` : ''}</span>
+                  </div>
                 </div>
-              </div>
-            `;
-          })
-          .join('')}
-      </div>
-    `;
+              `;
+            })
+            .join('')}
+        </div>
+      `
+        : '';
+
+    listSlot.innerHTML = modelSection + comboSection;
   }
 
   function renderList() {
@@ -436,9 +782,14 @@ export function createCuratorModalController({
     const { catalogModels, settings, context, openaiMod, isLoading } = getState();
     const oai = getOaiSettings(context, openaiMod);
     const activeModelId = oai?.nanogpt_model || '';
+    const activePreset = getActivePresetName(context, openaiMod, doc);
+    const slots = getArenaSlots(settings, activePreset);
     const favSet = new Set(settings.favorites || []);
-    const arenaSet = new Set(settings.arenaModels || []);
-    const arenaFull = arenaSet.size >= MAX_ARENA_MODELS;
+    const arenaCountByModel = new Map();
+    for (const s of slots) {
+      arenaCountByModel.set(s.modelId, (arenaCountByModel.get(s.modelId) || 0) + 1);
+    }
+    const arenaFull = slots.length >= MAX_ARENA_MODELS;
 
     if (isLoading && catalogModels.length === 0) {
       listSlot.innerHTML = `<div class="sna-empty-state">Loading NanoGPT catalog…</div>`;
@@ -461,7 +812,6 @@ export function createCuratorModalController({
       return;
     }
 
-    // Cap rendered DOM items to 200 at once with a helpful note if unfiltered search is huge
     const cap = 200;
     const slice = filtered.slice(0, cap);
 
@@ -471,7 +821,8 @@ export function createCuratorModalController({
           .map((m) => {
             const isFav = favSet.has(m.id);
             const isActive = m.id === activeModelId;
-            const inArena = arenaSet.has(m.id);
+            const slotCount = arenaCountByModel.get(m.id) || 0;
+            const inArena = slotCount > 0;
             const hiddenReason = getHiddenReason(m, settings, activeModelId);
             const isManuallyHidden = hiddenReason === 'manual';
             const tierBadge =
@@ -531,7 +882,7 @@ export function createCuratorModalController({
                     data-sna-modal-action="arena-toggle"
                     data-sna-model-id="${escapeHtml(m.id)}"
                     ${!inArena && arenaFull ? 'disabled' : ''}
-                  >${inArena ? '✓ Arena' : '+ Arena'}</button>
+                  >${inArena ? (slotCount > 1 ? `✓ Arena ×${slotCount}` : '✓ Arena') : '+ Arena'}</button>
                 </div>
               </div>
             `;
@@ -564,6 +915,7 @@ export function createCuratorModalController({
 
   function close() {
     isOpen = false;
+    presetBuilderOpen = false;
     backdropEl?.classList.add('sna-hidden');
   }
 

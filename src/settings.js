@@ -5,14 +5,118 @@ import {
   MAX_ARENA_MODELS,
 } from './constants.js';
 
+let slotUidSeq = 1;
+
+function makeSlotId(prefix = 'slot') {
+  return `${prefix}-${Date.now().toString(36)}-${slotUidSeq++}`;
+}
+
 function uniqueStrings(arr) {
   if (!Array.isArray(arr)) return [];
   return [...new Set(arr.filter((item) => typeof item === 'string' && item.trim().length > 0))];
 }
 
+export function normalizePresetName(presetName) {
+  if (typeof presetName !== 'string') return null;
+  const trimmed = presetName.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+export function resolveEffectivePresetName(presetName, activePresetName = null) {
+  const explicit = normalizePresetName(presetName);
+  if (explicit) return explicit;
+  return normalizePresetName(activePresetName) || '';
+}
+
+function makeSlotPairKey(modelId, presetName, activePresetName = null) {
+  const effective = resolveEffectivePresetName(presetName, activePresetName);
+  return `${modelId}::${effective}`;
+}
+
+/**
+ * Normalize & deduplicate Arena slots. Allows the SAME `modelId` across multiple
+ * slots whenever their effective `presetName` differs (Preset Arena mode), and
+ * only deduplicates exact `(modelId, effectivePresetName)` pairs.
+ */
+export function dedupeArenaSlots(rawSlots, activePresetName = null) {
+  if (!Array.isArray(rawSlots)) return [];
+  const seenPairs = new Set();
+  const seenIds = new Set();
+  const out = [];
+
+  for (let i = 0; i < rawSlots.length; i++) {
+    const item = rawSlots[i];
+    let modelId = '';
+    let presetName = null;
+    let id = '';
+
+    if (typeof item === 'string') {
+      modelId = item.trim();
+      presetName = null;
+      id = `slot-${i}`;
+    } else if (item && typeof item === 'object') {
+      modelId = typeof item.modelId === 'string' ? item.modelId.trim() : '';
+      presetName = normalizePresetName(item.presetName);
+      id = typeof item.id === 'string' && item.id.trim() ? item.id.trim() : `slot-${i}`;
+    }
+
+    if (!modelId) continue;
+
+    const pairKey = makeSlotPairKey(modelId, presetName, activePresetName);
+    if (seenPairs.has(pairKey)) continue;
+    seenPairs.add(pairKey);
+
+    while (seenIds.has(id)) {
+      id = makeSlotId('slot');
+    }
+    seenIds.add(id);
+
+    out.push({
+      id,
+      modelId,
+      presetName,
+    });
+
+    if (out.length >= MAX_ARENA_MODELS) break;
+  }
+
+  return out;
+}
+
+export function syncArenaModelsFromSlots(settings) {
+  if (!settings || typeof settings !== 'object') return [];
+  const slots = Array.isArray(settings.arenaSlots) ? settings.arenaSlots : [];
+  settings.arenaModels = slots.map((s) => s.modelId);
+  return settings.arenaModels;
+}
+
+/**
+ * Return normalized active `arenaSlots` from settings, falling back to hydrating
+ * from `arenaModels` if a legacy caller mutated `arenaModels` directly.
+ */
+export function getArenaSlots(settings, activePresetName = null) {
+  if (!settings || typeof settings !== 'object') return [];
+  if (Array.isArray(settings.arenaSlots) && settings.arenaSlots.length > 0) {
+    return settings.arenaSlots;
+  }
+  if (Array.isArray(settings.arenaModels) && settings.arenaModels.length > 0) {
+    settings.arenaSlots = dedupeArenaSlots(
+      settings.arenaModels.map((m, idx) => ({ id: `slot-${idx}`, modelId: m, presetName: null })),
+      activePresetName,
+    );
+    syncArenaModelsFromSlots(settings);
+    return settings.arenaSlots;
+  }
+  return [];
+}
+
 function normalizePresets(presets) {
   if (!Array.isArray(presets) || presets.length === 0) {
-    return DEFAULT_PRESETS.map((p) => ({ ...p, models: [...p.models] }));
+    return DEFAULT_PRESETS.map((p) => ({
+      ...p,
+      models: [...(p.models || [])],
+      slots: (p.slots || []).map((s) => ({ ...s })),
+    }));
   }
   const seen = new Set();
   const out = [];
@@ -21,13 +125,32 @@ function normalizePresets(presets) {
     const id = typeof p.id === 'string' && p.id.trim() ? p.id.trim() : `preset-${out.length + 1}`;
     if (seen.has(id)) continue;
     seen.add(id);
+
+    const rawSlots =
+      Array.isArray(p.slots) && p.slots.length > 0
+        ? p.slots
+        : Array.isArray(p.models)
+          ? p.models.map((m, idx) => ({ id: `slot-${idx}`, modelId: m, presetName: null }))
+          : [];
+    const normalizedSlots = dedupeArenaSlots(rawSlots).map((s) => ({
+      modelId: s.modelId,
+      presetName: s.presetName,
+    }));
+
     out.push({
       id,
       name: typeof p.name === 'string' && p.name.trim() ? p.name.trim() : id,
-      models: uniqueStrings(p.models).slice(0, MAX_ARENA_MODELS),
+      slots: normalizedSlots,
+      models: normalizedSlots.map((s) => s.modelId),
     });
   }
-  return out.length > 0 ? out : DEFAULT_PRESETS.map((p) => ({ ...p, models: [...p.models] }));
+  return out.length > 0
+    ? out
+    : DEFAULT_PRESETS.map((p) => ({
+        ...p,
+        models: [...(p.models || [])],
+        slots: (p.slots || []).map((s) => ({ ...s })),
+      }));
 }
 
 function normalizeLeaderboard(raw) {
@@ -36,6 +159,32 @@ function normalizeLeaderboard(raw) {
   for (const [modelId, entry] of Object.entries(raw)) {
     if (!modelId || !entry || typeof entry !== 'object') continue;
     out[modelId] = {
+      wins: Number.isFinite(entry.wins) ? entry.wins : 0,
+      appearances: Number.isFinite(entry.appearances) ? entry.appearances : 0,
+      blindWins: Number.isFinite(entry.blindWins) ? entry.blindWins : 0,
+      lastWinAt: Number.isFinite(entry.lastWinAt) ? entry.lastWinAt : 0,
+      lastWinningPreset: normalizePresetName(entry.lastWinningPreset) || '',
+    };
+  }
+  return out;
+}
+
+function normalizeComboLeaderboard(raw) {
+  if (!raw || typeof raw !== 'object') return {};
+  const out = {};
+  for (const [comboKey, entry] of Object.entries(raw)) {
+    if (!comboKey || !entry || typeof entry !== 'object') continue;
+    const parts = comboKey.split('::');
+    const modelId =
+      typeof entry.modelId === 'string' && entry.modelId.trim()
+        ? entry.modelId.trim()
+        : parts[0] || '';
+    const presetName =
+      normalizePresetName(entry.presetName) || normalizePresetName(parts.slice(1).join('::')) || '';
+    if (!modelId || !presetName) continue;
+    out[comboKey] = {
+      modelId,
+      presetName,
       wins: Number.isFinite(entry.wins) ? entry.wins : 0,
       appearances: Number.isFinite(entry.appearances) ? entry.appearances : 0,
       blindWins: Number.isFinite(entry.blindWins) ? entry.blindWins : 0,
@@ -53,6 +202,16 @@ export function normalizeSettings(raw) {
   const activePresetId = presets.some((p) => p.id === src.activePresetId)
     ? src.activePresetId
     : presets[0].id;
+
+  // Migrate seamlessly from legacy `arenaModels` when `arenaSlots` is absent/empty
+  let arenaSlots = [];
+  if (Array.isArray(src.arenaSlots) && src.arenaSlots.length > 0) {
+    arenaSlots = dedupeArenaSlots(src.arenaSlots);
+  } else if (Array.isArray(src.arenaModels) && src.arenaModels.length > 0) {
+    arenaSlots = dedupeArenaSlots(
+      src.arenaModels.map((m, idx) => ({ id: `slot-${idx}`, modelId: m, presetName: null })),
+    );
+  }
 
   return {
     activeTierFilter: validFilters.has(src.activeTierFilter)
@@ -85,10 +244,12 @@ export function normalizeSettings(raw) {
     blindMode:
       typeof src.blindMode === 'boolean' ? src.blindMode : DEFAULT_SETTINGS.blindMode,
     mobileArenaLayout: src.mobileArenaLayout === 'stack' ? 'stack' : 'tabs',
-    arenaModels: uniqueStrings(src.arenaModels).slice(0, MAX_ARENA_MODELS),
+    arenaSlots,
+    arenaModels: arenaSlots.map((s) => s.modelId),
     activePresetId,
     arenaPresets: presets,
     leaderboard: normalizeLeaderboard(src.leaderboard),
+    comboLeaderboard: normalizeComboLeaderboard(src.comboLeaderboard),
     autoRemoveGuidedGenerations:
       typeof src.autoRemoveGuidedGenerations === 'boolean'
         ? src.autoRemoveGuidedGenerations
@@ -115,6 +276,10 @@ export function normalizeSettings(raw) {
       ? src.expandPov
       : DEFAULT_SETTINGS.expandPov,
     expandModelMode: src.expandModelMode === 'active' ? 'active' : 'sub_helper',
+    autoAdoptWinningPreset:
+      typeof src.autoAdoptWinningPreset === 'boolean'
+        ? src.autoAdoptWinningPreset
+        : DEFAULT_SETTINGS.autoAdoptWinningPreset,
   };
 }
 
@@ -159,29 +324,123 @@ export function toggleHidden(settings, modelId) {
   return true;
 }
 
-export function toggleArenaModel(settings, modelId) {
-  if (!modelId) return { added: false, reason: 'invalid' };
-  const idx = settings.arenaModels.indexOf(modelId);
-  if (idx >= 0) {
-    settings.arenaModels.splice(idx, 1);
-    return { added: false, reason: 'removed' };
-  }
-  if (settings.arenaModels.length >= MAX_ARENA_MODELS) {
+export function addArenaSlot(
+  settings,
+  { modelId, presetName = null, activePresetName = null, availablePresets = [] } = {},
+) {
+  const cleanModel = typeof modelId === 'string' ? modelId.trim() : '';
+  if (!cleanModel) return { added: false, reason: 'invalid' };
+  const slots = getArenaSlots(settings, activePresetName);
+  if (slots.length >= MAX_ARENA_MODELS) {
     return { added: false, reason: 'full' };
   }
-  settings.arenaModels.push(modelId);
-  return { added: true, reason: 'added' };
+
+  let chosenPreset = normalizePresetName(presetName);
+  let targetKey = makeSlotPairKey(cleanModel, chosenPreset, activePresetName);
+  const existingKeys = new Set(
+    slots.map((s) => makeSlotPairKey(s.modelId, s.presetName, activePresetName)),
+  );
+
+  // If the requested pair is a duplicate and caller provided availablePresets (e.g. "+ Same Model"),
+  // auto-pick the first unused preset so the new slot is immediately ready to compare!
+  if (existingKeys.has(targetKey) && Array.isArray(availablePresets) && availablePresets.length > 0) {
+    for (const candidatePreset of availablePresets) {
+      const norm = normalizePresetName(candidatePreset);
+      if (!norm) continue;
+      const candKey = makeSlotPairKey(cleanModel, norm, activePresetName);
+      if (!existingKeys.has(candKey)) {
+        chosenPreset = norm;
+        targetKey = candKey;
+        break;
+      }
+    }
+  }
+
+  if (existingKeys.has(targetKey)) {
+    return { added: false, reason: 'duplicate' };
+  }
+
+  const slot = {
+    id: makeSlotId('slot'),
+    modelId: cleanModel,
+    presetName: chosenPreset,
+  };
+  settings.arenaSlots = [...slots, slot];
+  syncArenaModelsFromSlots(settings);
+  return { added: true, reason: 'added', slot };
 }
 
-export function saveArenaPreset(settings, name, models = settings.arenaModels) {
+export function removeArenaSlot(settings, slotIdOrIndex) {
+  const slots = getArenaSlots(settings);
+  let idx = -1;
+  if (typeof slotIdOrIndex === 'number') {
+    idx = slotIdOrIndex;
+  } else if (typeof slotIdOrIndex === 'string') {
+    idx = slots.findIndex((s) => s.id === slotIdOrIndex);
+  }
+  if (idx < 0 || idx >= slots.length) return { removed: false };
+  const [removedSlot] = slots.splice(idx, 1);
+  settings.arenaSlots = slots;
+  syncArenaModelsFromSlots(settings);
+  return { removed: true, slot: removedSlot };
+}
+
+export function updateArenaSlotPreset(settings, slotId, presetName, activePresetName = null) {
+  const slots = getArenaSlots(settings, activePresetName);
+  const target = slots.find((s) => s.id === slotId);
+  if (!target) return { updated: false, reason: 'not_found' };
+
+  const normalized = normalizePresetName(presetName);
+  const effectiveNew =
+    normalized && activePresetName && normalized === activePresetName ? null : normalized;
+  const nextKey = makeSlotPairKey(target.modelId, effectiveNew, activePresetName);
+
+  const duplicate = slots.some(
+    (s) => s.id !== slotId && makeSlotPairKey(s.modelId, s.presetName, activePresetName) === nextKey,
+  );
+  if (duplicate) {
+    return { updated: false, reason: 'duplicate' };
+  }
+
+  target.presetName = effectiveNew;
+  syncArenaModelsFromSlots(settings);
+  return { updated: true, slot: target };
+}
+
+export function setArenaSlots(settings, rawSlots, activePresetName = null) {
+  settings.arenaSlots = dedupeArenaSlots(rawSlots, activePresetName);
+  syncArenaModelsFromSlots(settings);
+  return settings.arenaSlots;
+}
+
+export function toggleArenaModel(settings, modelId, activePresetName = null) {
+  if (!modelId) return { added: false, reason: 'invalid' };
+  const slots = getArenaSlots(settings, activePresetName);
+  const existingIdx = slots.findIndex((s) => s.modelId === modelId);
+  if (existingIdx >= 0) {
+    // Remove all slots for this modelId when toggling OFF from the model catalog card
+    settings.arenaSlots = slots.filter((s) => s.modelId !== modelId);
+    syncArenaModelsFromSlots(settings);
+    return { added: false, reason: 'removed' };
+  }
+  return addArenaSlot(settings, { modelId, presetName: null, activePresetName });
+}
+
+export function saveArenaPreset(settings, name, slotsOrModels = settings.arenaSlots) {
   const trimmed = String(name || '').trim();
   if (!trimmed) return null;
-  const cleanModels = uniqueStrings(models).slice(0, MAX_ARENA_MODELS);
+  const cleanSlots = dedupeArenaSlots(slotsOrModels).map((s) => ({
+    modelId: s.modelId,
+    presetName: s.presetName,
+  }));
+  const cleanModels = cleanSlots.map((s) => s.modelId);
+
   const existing = settings.arenaPresets.find(
     (p) => p.name.toLowerCase() === trimmed.toLowerCase(),
   );
   if (existing) {
     existing.name = trimmed;
+    existing.slots = cleanSlots;
     existing.models = cleanModels;
     settings.activePresetId = existing.id;
     return existing;
@@ -191,17 +450,29 @@ export function saveArenaPreset(settings, name, models = settings.arenaModels) {
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-|-$/g, '');
   const id = `${slug || 'preset'}-${Date.now().toString(36)}`;
-  const created = { id, name: trimmed, models: cleanModels };
+  const created = { id, name: trimmed, slots: cleanSlots, models: cleanModels };
   settings.arenaPresets.push(created);
   settings.activePresetId = id;
   return created;
 }
 
-export function applyArenaPreset(settings, presetId) {
+export function applyArenaPreset(settings, presetId, activePresetName = null) {
   const preset = settings.arenaPresets.find((p) => p.id === presetId);
   if (!preset) return null;
   settings.activePresetId = preset.id;
-  settings.arenaModels = [...preset.models].slice(0, MAX_ARENA_MODELS);
+  const sourceSlots =
+    Array.isArray(preset.slots) && preset.slots.length > 0
+      ? preset.slots
+      : (preset.models || []).map((m) => ({ modelId: m, presetName: null }));
+  setArenaSlots(
+    settings,
+    sourceSlots.map((s, idx) => ({
+      id: `slot-${idx}`,
+      modelId: s.modelId,
+      presetName: s.presetName ?? null,
+    })),
+    activePresetName,
+  );
   return preset;
 }
 
@@ -216,19 +487,56 @@ export function deleteArenaPreset(settings, presetId) {
   return true;
 }
 
-export function recordArenaResult(settings, participantModelIds, winnerModelId, wasBlind = false) {
+/**
+ * Record Arena results into BOTH Model leaderboard (`settings.leaderboard`) and
+ * Model + Preset combo leaderboard (`settings.comboLeaderboard`) when preset metadata is present.
+ * Backwards compatible with legacy `(settings, string[], string, boolean)` calls.
+ */
+export function recordArenaResult(settings, participants, winner, wasBlind = false) {
   if (!settings.leaderboard || typeof settings.leaderboard !== 'object') {
     settings.leaderboard = {};
   }
-  const uniqueParticipants = uniqueStrings(participantModelIds);
+  if (!settings.comboLeaderboard || typeof settings.comboLeaderboard !== 'object') {
+    settings.comboLeaderboard = {};
+  }
+
+  const normalizedParticipants = (Array.isArray(participants) ? participants : [])
+    .map((p) => {
+      if (typeof p === 'string') return { modelId: p.trim(), presetName: '' };
+      if (p && typeof p === 'object') {
+        return {
+          modelId: typeof p.modelId === 'string' ? p.modelId.trim() : '',
+          presetName: normalizePresetName(p.presetName || p.effectivePresetName) || '',
+        };
+      }
+      return null;
+    })
+    .filter((p) => p && p.modelId);
+
+  const winnerModelId =
+    typeof winner === 'string'
+      ? winner.trim()
+      : typeof winner?.modelId === 'string'
+        ? winner.modelId.trim()
+        : '';
+  const winnerPresetName =
+    typeof winner === 'object' && winner
+      ? normalizePresetName(winner.presetName || winner.effectivePresetName) || ''
+      : '';
+
   const now = Date.now();
-  for (const modelId of uniqueParticipants) {
+
+  // 1. Model-level stats (deduplicated per modelId per round so same-model Preset Arena
+  //    counts as 1 model appearance rather than inflating model appearances 3x)
+  const uniqueModelIds = [...new Set(normalizedParticipants.map((p) => p.modelId))];
+  for (const modelId of uniqueModelIds) {
     if (!settings.leaderboard[modelId]) {
       settings.leaderboard[modelId] = {
         wins: 0,
         appearances: 0,
         blindWins: 0,
         lastWinAt: 0,
+        lastWinningPreset: '',
       };
     }
     settings.leaderboard[modelId].appearances += 1;
@@ -236,6 +544,35 @@ export function recordArenaResult(settings, participantModelIds, winnerModelId, 
       settings.leaderboard[modelId].wins += 1;
       if (wasBlind) settings.leaderboard[modelId].blindWins += 1;
       settings.leaderboard[modelId].lastWinAt = now;
+      if (winnerPresetName) {
+        settings.leaderboard[modelId].lastWinningPreset = winnerPresetName;
+      }
+    }
+  }
+
+  // 2. Combo-level stats (`modelId::presetName`) whenever presets are present
+  const comboParticipants = normalizedParticipants.filter((p) => p.presetName);
+  const seenCombos = new Set();
+  for (const part of comboParticipants) {
+    const comboKey = `${part.modelId}::${part.presetName}`;
+    if (seenCombos.has(comboKey)) continue;
+    seenCombos.add(comboKey);
+
+    if (!settings.comboLeaderboard[comboKey]) {
+      settings.comboLeaderboard[comboKey] = {
+        modelId: part.modelId,
+        presetName: part.presetName,
+        wins: 0,
+        appearances: 0,
+        blindWins: 0,
+        lastWinAt: 0,
+      };
+    }
+    settings.comboLeaderboard[comboKey].appearances += 1;
+    if (part.modelId === winnerModelId && part.presetName === winnerPresetName) {
+      settings.comboLeaderboard[comboKey].wins += 1;
+      if (wasBlind) settings.comboLeaderboard[comboKey].blindWins += 1;
+      settings.comboLeaderboard[comboKey].lastWinAt = now;
     }
   }
 }
@@ -253,8 +590,30 @@ export function getLeaderboardRows(settings) {
         blindWins: stats.blindWins || 0,
         winRate: appearances > 0 ? wins / appearances : 0,
         lastWinAt: stats.lastWinAt || 0,
+        lastWinningPreset: stats.lastWinningPreset || '',
       };
     })
     .filter((row) => row.appearances > 0)
+    .sort((a, b) => b.wins - a.wins || b.winRate - a.winRate || b.lastWinAt - a.lastWinAt);
+}
+
+export function getComboLeaderboardRows(settings) {
+  const lb = settings?.comboLeaderboard || {};
+  return Object.entries(lb)
+    .map(([comboKey, stats]) => {
+      const appearances = stats.appearances || 0;
+      const wins = stats.wins || 0;
+      return {
+        comboKey,
+        modelId: stats.modelId,
+        presetName: stats.presetName,
+        wins,
+        appearances,
+        blindWins: stats.blindWins || 0,
+        winRate: appearances > 0 ? wins / appearances : 0,
+        lastWinAt: stats.lastWinAt || 0,
+      };
+    })
+    .filter((row) => row.appearances > 0 && row.modelId && row.presetName)
     .sort((a, b) => b.wins - a.wins || b.winRate - a.winRate || b.lastWinAt - a.lastWinAt);
 }

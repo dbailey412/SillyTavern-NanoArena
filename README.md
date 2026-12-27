@@ -1,4 +1,4 @@
-# SillyTavern-NanoArena v2.0.0 (`NanoGPT Curator & Arena`)
+# SillyTavern-NanoArena v2.1.0 (`NanoGPT Curator & Arena`)
 
 Zero-build-step client-side extension for **SillyTavern** and **TauriTavern (v2.5.1+ Android/Desktop)** combining:
 
@@ -9,11 +9,16 @@ Zero-build-step client-side extension for **SillyTavern** and **TauriTavern (v2.
    - Smart clutter filters (toggleable): hides dated snapshot duplicates when a canonical/newer alias exists and hides non-RP utility models (coding, OCR, embedding, audio, guardrails) without ever hiding starred favorites or the active model.
    - **Auto-PAYG Billing Guard**: automatically turns `#nanogpt_payg_override` **OFF** for subscription models and **ON** for PAYG models whenever you switch models or Connection Profiles.
 
-2. **Parallel Multi-Model Arena (`2–4` Concurrent Models)**
-   - Runs 2–4 models simultaneously (`~1×` wall-clock wait) against the exact assembled SillyTavern prompt (preset order, character card, persona, World Info, macros, regexes) with live SSE streaming and optional reasoning display.
-   - **Mobile-first drawer** (`< 768px` swipeable pill tabs + `Stack / Tabs` toggle; `>= 768px` responsive side-by-side grid), zero DOM injection inside `#chat` (100% compatible with TauriTavern `ChatSurface` virtualization).
-   - **Blind Taste-Test Mode**: shuffles and masks models as `Candidate A / B / C / D` until you tap **Reveal Models** or pick a winner, tracking your personal win rates in the **Arena Leaderboard**.
-   - **Native Swipes Commit**: picking a winner saves every successful candidate as a native SillyTavern swipe (`swipes` + `swipe_info` + `swipe_id`) via `await context.saveChat()`.
+2. **Per-Slot Model + Preset Pairing & Same-Model "Preset Arena" (v2.1.0)**
+   - Every Arena slot (`Slot 1` – `Slot 4`) pairs a **Model** with an optional **Chat Completion Preset** (`★ Use Active Preset` or any installed preset discovered from `openai_setting_names` / `#settings_preset_openai`).
+   - **Same-Model Preset Arena**: run the exact same model (e.g., `deepseek/deepseek-v4-pro-0813`) across 2–4 different presets (`Celia V5.4` vs `Freaky Frankenstein 5.8` vs `DEUS EX MACHINA V5.0`) simultaneously! Includes a 1-tap **`+ Same Model`** button and a quick **`🎭 Preset Arena (1 Model × N Presets)`** builder.
+   - **Headless Per-Slot Prompt & Sampler Compilation**: compiles each custom preset's prompt order, macros, depth injections, and sampler parameters (`temp_openai`, `top_p`, `top_k`, `min_p`, `repetition_penalty`, `max_tokens`) concurrently without ever mutating global `oai_settings.preset_settings_openai` (using TauriTavern v2.5.1's native headless `assembleOpenAIChatCompletionPrompt` with a clean deterministic fallback assembler).
+   - **Scoped Preset Regex Preview & Auto-Adopt Winning Preset**: previews each candidate card using that slot's `AI_OUTPUT` regexes, applies each candidate's permanent `AI_OUTPUT` regexes on swipe commit, persists `swipe_info[i].extra.preset` & `message.extra.preset`, tracks both **Model** and **Model × Preset Combo** win rates on the Leaderboard, and optionally switches TauriTavern's active preset to the Arena winner (`☑ Switch active preset to winner`).
+   - **Blind Taste-Test Mode**: shuffles and masks **both** model names **and** preset names as `Candidate A / B / C / D` until you tap **Reveal Models** or pick a winner.
+   - **Contextual In-UI Disclaimers (Zero Clutter When Unused)**:
+     - Amber companion-extension callouts when mixing `Megumin*` (Chomusuke companion) or `Weep v4*` (global NoAss history flattening; `Weep v3.1` mixes freely).
+     - Display-only styling regex note + footer toggle when custom/mixed presets are armed.
+     - Mixed-preset / collapsible HUD tip banner inside `🧬 Stitch` only when donor formats differ.
 
 3. **Mobile-First `🧬 Stitch` Tab & Latest-Swipes Stitcher (v2.0.0)**
    - Combine the best paragraphs, spoken dialogue/narration blocks, or sentences across Arena candidates or multi-swipe replies with thumb-friendly (`>= 44px`) 1-tap `🔄 Swap`, `↑`/`↓` reorder, `×` delete, `+ Insert`, joiner cycling (`¶` / `↵` / `␣`), `✏️ Raw Text` editing, and full Undo stack.
@@ -26,7 +31,7 @@ Zero-build-step client-side extension for **SillyTavern** and **TauriTavern (v2.
 
 5. **Compact Collapsible Composer Steering Bar (v2.0.0)**
    - Mounts cleanly above `#send_form` (strictly outside `#chat` for `ChatSurface` virtualization safety):
-     - **`🎬 Note` (Director Note)**: 1-turn ephemeral scene cue injected into both normal single-model sends (`CHAT_COMPLETION_PROMPT_READY`) and Parallel Arena runs, then auto-cleared.
+     - **`🎬 Note` (Director Note)**: 1-turn ephemeral scene cue injected into both normal single-model sends (`CHAT_COMPLETION_PROMPT_READY`) and Parallel Arena / Preset Arena runs, then auto-cleared.
      - **`👈 Regen` (Guided Regen)**: regenerates the latest reply using your Director Note or composer text (`1-Model Regen` or `⚔️ Arena Regen`), preserving swipes.
      - **`✍️ Expand` (Expand Outline)**: expands shorthand notes (or generates a natural next user beat) in `1st` / `2nd` / `3rd` person POV streaming live into `#send_textarea`, with 1-tap **`↩ Restore`** undo.
      - **`✈️ Silent` (Silent Send)**: submits your user message without triggering AI generation.
@@ -52,5 +57,5 @@ npm install
 npm test
 ```
 
-- `npm run test:unit` — Live NanoGPT API schema verification + unit tests for catalog classification, smart filters, Auto-PAYG guard, SSE/JSON streaming, blind masking, Stitch engine, Surgical Revise (`$0` Sub Helper routing), Director Note steering, and legacy GuidedGenerations cleanup.
-- `npm run test:e2e` — Headless Playwright mobile-viewport (`390×844`) smoke test verifying `#chat` virtualization safety, automatic GuidedGenerations removal, Curator syncing, Steering Bar (`🎬 Note`, `✍️ Expand` + `↩ Restore`, `✈️ Silent`), 3-model concurrent Arena + `🧬 Stitch` tab commit, and `$0` Sub Helper `✏️ Revise` swipe persistence.
+- `npm run test:unit` — Live NanoGPT API schema verification + unit tests for catalog classification, smart filters, Auto-PAYG guard, SSE/JSON streaming, blind masking, per-slot preset pairing & headless prompt/sampler compilation, scoped regexes, auto-adopt preset, contextual disclaimers, Stitch engine, Surgical Revise (`$0` Sub Helper routing), Director Note steering, and legacy GuidedGenerations cleanup.
+- `npm run test:e2e` — Headless Playwright mobile-viewport (`390×844`) smoke test verifying `#chat` virtualization safety, automatic GuidedGenerations removal, Curator syncing, Steering Bar (`🎬 Note`, `✍️ Expand` + `↩ Restore`, `✈️ Silent`), 3-model concurrent Arena + `🧬 Stitch` tab commit, `$0` Sub Helper `✏️ Revise` swipe persistence, and Same-Model 3-Preset Blind Arena (`Celia V5.4` vs `Freaky Frankenstein 5.8` vs `DEUS EX MACHINA V5.0`) with Megumin warning, display-regex note, mixed-preset Stitch tip, scoped regex preview, and winning preset auto-adoption.

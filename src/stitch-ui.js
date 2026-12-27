@@ -1,3 +1,4 @@
+import { detectStitchMixedFormatWarning } from './preset-assembler.js';
 import {
   JOINER_LABELS,
   buildDonorsFromMessageSwipes,
@@ -46,6 +47,7 @@ export function mountStitchWorkspace({
     const canUndo = session.canUndo();
     const undoDepth = session.undoDepth();
     const isEmpty = session.getAssembledText().trim().length === 0;
+    const mixedFormatTip = detectStitchMixedFormatWarning(donors);
 
     const granularityTabs = [
       { id: 'paragraphs', label: '¶ Paragraphs' },
@@ -286,6 +288,12 @@ export function mountStitchWorkspace({
           <span class="sna-chip sna-stitch-wordcount" data-sna-role="wordcount">${wordCount}w</span>
         </div>
       </div>
+
+      ${
+        mixedFormatTip
+          ? `<div class="sna-stitch-tip-banner" data-sna-role="stitch-mixed-tip">${escapeHtml(mixedFormatTip)}</div>`
+          : ''
+      }
 
       ${insertTrayHtml}
 

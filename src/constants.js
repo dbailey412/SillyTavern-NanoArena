@@ -15,11 +15,13 @@ export const DEFAULT_PRESETS = [
     id: 'sub-trio',
     name: 'Sub Trio',
     models: [],
+    slots: [],
   },
   {
     id: 'heavy-hitters',
     name: 'Heavy Hitters',
     models: [],
+    slots: [],
   },
 ];
 
@@ -39,9 +41,11 @@ export const DEFAULT_SETTINGS = Object.freeze({
   blindMode: false,
   mobileArenaLayout: 'tabs', // 'tabs' | 'stack'
   arenaModels: [],
+  arenaSlots: [], // Array<{ id: string, modelId: string, presetName: string | null }>
   activePresetId: 'sub-trio',
   arenaPresets: DEFAULT_PRESETS,
-  leaderboard: {}, // { [modelId]: { wins: number, appearances: number, blindWins: number, lastWinAt: number } }
+  leaderboard: {}, // { [modelId]: { wins, appearances, blindWins, lastWinAt, lastWinningPreset } }
+  comboLeaderboard: {}, // { [`${modelId}::${presetName}`]: { modelId, presetName, wins, appearances, blindWins, lastWinAt } }
   // v2.0.0 additions
   autoRemoveGuidedGenerations: true,
   guidedGenerationsRemoved: false,
@@ -52,6 +56,8 @@ export const DEFAULT_SETTINGS = Object.freeze({
   directorNoteDepth: 0,
   expandPov: '1st', // '1st' | '2nd' | '3rd'
   expandModelMode: 'sub_helper', // 'active' | 'sub_helper'
+  // v2.1.0 additions
+  autoAdoptWinningPreset: true,
 });
 
 export const CANDIDATE_LETTERS = ['A', 'B', 'C', 'D'];

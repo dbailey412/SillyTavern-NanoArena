@@ -12,9 +12,10 @@ import {
 } from './src/curator-sync.js';
 import { createDirectorNoteStore } from './src/director-note.js';
 import { cleanupLegacyGuidedGenerations } from './src/legacy-cleanup.js';
+import { getActivePresetName } from './src/preset-assembler.js';
 import { createReviseSheetController } from './src/revise-ui.js';
 import { createSettingsUiController } from './src/settings-panel.js';
-import { getExtensionSettings, saveExtensionSettings } from './src/settings.js';
+import { getArenaSlots, getExtensionSettings, saveExtensionSettings } from './src/settings.js';
 import { createSteeringBarController } from './src/steering-bar.js';
 import { commitArenaStitchedResult } from './src/stitch-engine.js';
 import { createStitchSheetController } from './src/stitch-ui.js';
@@ -161,21 +162,22 @@ function handleSelectModelFromUi(modelId) {
   syncSelectAndGuard({ rebuildSelect: true, runGuard: true });
 }
 
-async function handleLaunchArena(customModels = null, options = {}) {
+async function handleLaunchArena(customLineup = null, options = {}) {
+  const activePreset = getActivePresetName(state.context, state.openaiMod, globalThis.document);
   const lineup =
-    Array.isArray(customModels) && customModels.length >= 2
-      ? customModels
-      : state.settings.arenaModels;
+    Array.isArray(customLineup) && customLineup.length >= 2
+      ? customLineup
+      : getArenaSlots(state.settings, activePreset);
 
   if (!Array.isArray(lineup) || lineup.length < 2) {
-    drawerCtrl?.showToast('Pick 2–4 models in NanoGPT Curator to run Parallel Arena.');
+    drawerCtrl?.showToast('Pick 2–4 Arena slots in NanoGPT Curator to run Parallel Arena.');
     modalCtrl?.open();
     return null;
   }
 
   try {
     const { runState, completionPromise } = await launchParallelArenaRun({
-      modelIds: lineup,
+      slots: lineup,
       catalogMap: state.catalogMap,
       settings: state.settings,
       context: state.context,
@@ -253,6 +255,15 @@ function bindHostListeners() {
         oai.nanogpt_payg_override = Boolean(paygCheckbox.checked);
       }
       toolbarCtrl?.render();
+    });
+  }
+
+  const presetSelect = doc?.getElementById?.('settings_preset_openai');
+  if (presetSelect && !presetSelect.dataset.snaBound) {
+    presetSelect.dataset.snaBound = '1';
+    presetSelect.addEventListener('change', () => {
+      settingsUiCtrl?.render();
+      if (modalCtrl?.isOpen()) modalCtrl.render();
     });
   }
 
@@ -354,6 +365,8 @@ export async function initNanoArena() {
         chosenCandidateId: candId,
         context: state.context,
         settings: state.settings,
+        openaiMod: state.openaiMod,
+        doc: globalThis.document,
       });
       state.activeArenaRun = null;
       settingsUiCtrl?.render();
