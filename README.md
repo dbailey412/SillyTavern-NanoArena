@@ -1,4 +1,4 @@
-# SillyTavern-NanoArena v2.2.1 (`NanoGPT Curator & Arena`)
+# SillyTavern-NanoArena v2.2.2 (`NanoGPT Curator & Arena`)
 
 Zero-build-step client-side extension for **SillyTavern** and **TauriTavern (v2.5.1+ Android/Desktop)** combining:
 
@@ -50,10 +50,11 @@ Zero-build-step client-side extension for **SillyTavern** and **TauriTavern (v2.
    - Adds a compact **`⬆ Update`** button directly inside the Curator Modal header and **`⬆ Check for NanoArena Update`** (`v2.2.1`) inside Extension Settings, calling `/api/extensions/discover` + `/api/extensions/update` with automatic `third-party/` name fallback and auto-reload when a newer commit is pulled.
    - Automatically detects zip-imported `.git`-less `Preset-Auto-Guard` once on startup via `/api/extensions/version`, cleanly reinstalls it from `https://github.com/dbailey412/Preset-Auto-Guard` (preserving 100% of `extensionSettings.PresetAutoGuard`), and provides a manual **`🔧 Repair Preset-Auto-Guard Git Link`** button in Settings so TauriTavern's `Update all` runs error-free.
 
-8. **Chat-Accurate Rich HTML/HUD Previews & Mobile Ergonomics Polish (v2.2.1)**
-   - **Chat-Accurate Rich Preview Renderer**: routes completed active-preset Arena cards through native `context.messageFormatting()` + `DOMPurify` inside `.sna-rp-content.mes_text` (and applies depth-aware scoped preset regexes + HTML-safe Markdown + sanitizer on custom-preset slots), so `<style>` + `<details>` HUDs (`DEUS EX MACHINA V5` `.dem-card`, Nemo, Sola, Lucid Loom) and Dialogue Colorizer quotes render just like main chat instead of raw CSS text, while stripping `<style>`/`<svg>`/HTML tags from word counts.
-   - **Non-Overlapping Arena Tabs & Wrapped Header Actions**: ellipsizes long model/preset tab pills (`flex: 0 0 auto; max-width: 145px; overflow: hidden; text-overflow: ellipsis`) inside a smooth horizontal scroll strip and wraps header actions cleanly on narrow mobile viewports.
-   - **Unified Mobile Curator Scroll & Collapsible `⚔️ Arena Lineup`**: moves the Arena Lineup and filter toggles into a unified mobile scroll flow with a sticky search/tabs bar (plus a compact `⚔️ N/4 · Run` quick-launch pill), a 1-tap collapsible `⚔️ Arena Lineup (N/4)` toggle, non-wrapping tier badges, `z-index: 30100+` overlays, and removal of the retired one-time `GuidedGenerations` migration code.
+8. **Chat-Accurate Rich HTML/HUD Previews, Per-Slot Reasoning Guardrails & Screen-Sleep Resilience (v2.2.1–v2.2.2)**
+   - **Chat-Accurate Rich Preview Renderer**: routes completed active-preset Arena cards through native `context.messageFormatting()` + `DOMPurify` inside `.sna-rp-content.mes_text` (and applies depth-aware, read-only macro-expanded scoped preset regexes + HTML-safe Markdown + sanitizer on custom-preset/streaming slots), so `<style>` + `<details>` HUDs (`DEUS EX MACHINA V5` `.dem-card`, Nemo, Sola, Lucid Loom) render like main chat without raw CSS or false `{{#if .preset_error}}` warnings.
+   - **`🧠 Reasoning` vs `🔒 Reasoning Required` Badges & Per-Slot Reasoning Control (v2.2.2)**: inspects NanoGPT's live `reasoning` / `supported_efforts` / `toggleable` metadata to label toggleable models **`🧠 Reasoning`** vs locked/non-toggleable models **`🔒 Reasoning Required`**, adds a per-slot **`🧠`** reasoning effort dropdown right inside the **`⚔️ Arena Lineup`**, and automatically clamps outbound `reasoning_effort` so presets with Reasoning Off never fail with `400` on `🔒 Reasoning Required` models.
+   - **Screen Wake Lock, Wake-Stall Salvage & Single-Card `🔄 Retry` (v2.2.2)**: holds a mobile Screen Wake Lock during active runs, detects Android screen-off dead SSE sockets on wake, preserves any partial streamed prose (`■ Stop & Keep Draft`) as readable/pickable/revisable instead of wiping it, and adds a 1-tap **`🔄 Retry`** button on individual cards.
+   - **Mobile Ergonomics**: chat-bar **`⚔️`** button opens **Curator & Arena Lineup** for review before launching; unified mobile Curator scroll + sticky search/tabs + collapsible `⚔️ Arena Lineup (N/4)`; ellipsized non-overlapping Arena tabs; `z-index: 30100+` overlays.
 
 ## Installation (1-Tap Git URL)
 

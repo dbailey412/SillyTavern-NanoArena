@@ -11,6 +11,7 @@ import {
   getActivePresetName,
   listAvailablePresets,
 } from './preset-assembler.js';
+import { classifyModelReasoning, getSlotReasoningSelectSpec } from './reasoning.js';
 import { SAMPLER_PROFILE_META, buildSamplerArenaSlots } from './sampler-spice.js';
 import {
   addArenaSlot,
@@ -28,6 +29,7 @@ import {
   toggleFavorite,
   toggleHidden,
   updateArenaSlotPreset,
+  updateArenaSlotReasoning,
 } from './settings.js';
 
 function escapeHtml(str) {
@@ -171,6 +173,15 @@ export function createCuratorModalController({
         const slotId = target.dataset.snaSlotId;
         const val = target.value || null;
         const res = updateArenaSlotPreset(settings, slotId, val, activePreset);
+        if (res.updated) {
+          saveExtensionSettings(context);
+          onSettingsChanged?.();
+        }
+        renderArenaBar();
+      } else if (target.matches('[data-sna-role="slot-reasoning-select"]')) {
+        const slotId = target.dataset.snaSlotId;
+        const val = target.value || null;
+        const res = updateArenaSlotReasoning(settings, slotId, val, activePreset);
         if (res.updated) {
           saveExtensionSettings(context);
           onSettingsChanged?.();
@@ -663,6 +674,23 @@ export function createCuratorModalController({
                     s.presetName,
                     activePreset,
                   );
+                  const rSpec = getSlotReasoningSelectSpec(meta, s.modelId, s.reasoningEffort);
+                  const reasoningControlHtml = rSpec.showSelect
+                    ? `<select
+                        class="sna-select-compact sna-slot-reasoning-select"
+                        data-sna-role="slot-reasoning-select"
+                        data-sna-slot-id="${escapeHtml(s.id)}"
+                        aria-label="Reasoning for Slot ${idx + 1}"
+                        title="${rSpec.info.required ? 'Reasoning is required on this model (choose effort level)' : 'Reasoning mode for this slot'}"
+                      >${rSpec.options
+                        .map(
+                          (o) =>
+                            `<option value="${escapeHtml(o.value)}" ${o.value === rSpec.selectedValue ? 'selected' : ''}>${escapeHtml(o.label)}</option>`,
+                        )
+                        .join('')}</select>`
+                    : rSpec.lockedBadgeOnly
+                      ? `<span class="sna-badge sna-badge-reasoning-req" data-sna-role="slot-reasoning-locked" title="Reasoning is always on for this model">${escapeHtml(rSpec.lockedLabel)}</span>`
+                      : '';
                   return `
                     <div class="sna-slot-row" data-sna-slot-row="${escapeHtml(s.id)}">
                       <div class="sna-slot-row-info">
@@ -679,6 +707,7 @@ export function createCuratorModalController({
                           data-sna-slot-id="${escapeHtml(s.id)}"
                           aria-label="Preset for Slot ${idx + 1}"
                         >${presetOptsHtml}</select>
+                        ${reasoningControlHtml}
                         ${
                           !arenaFull
                             ? `<button
@@ -934,9 +963,15 @@ export function createCuratorModalController({
               hiddenReason && hiddenReason !== 'manual'
                 ? `<span class="sna-badge sna-badge-muted">Auto-hidden: ${hiddenReason}</span>`
                 : '';
+            const rInfo = m.reasoningInfo || classifyModelReasoning(m, m.id);
+            const reasoningBadge = rInfo.capable
+              ? rInfo.required
+                ? `<span class="sna-badge sna-badge-reasoning-req" data-sna-role="reasoning-req-badge" title="Reasoning cannot be turned off on this model">🔒 Reasoning Required</span>`
+                : `<span class="sna-chip sna-chip-reasoning" data-sna-role="reasoning-opt-badge" title="Reasoning supported (can be toggled on or off)">🧠 Reasoning</span>`
+              : '';
             const capChips = [
               m.contextLabel ? `<span class="sna-chip">${escapeHtml(m.contextLabel)} ctx</span>` : '',
-              m.capabilities?.reasoning ? `<span class="sna-chip">🧠 Reasoning</span>` : '',
+              reasoningBadge,
               m.capabilities?.vision ? `<span class="sna-chip">👁 Vision</span>` : '',
             ]
               .filter(Boolean)

@@ -637,7 +637,17 @@ export function applyPresetOutputRegexes(
 
       const replacement = rawReplacement.replace(/\{\{match\}\}/gi, '$&');
       try {
-        result = result.replace(re, replacement);
+        let next = result.replace(re, replacement);
+        if (rawReplacement.includes('{{')) {
+          if (typeof substituteParams === 'function') {
+            next = String(substituteParams(next) ?? next);
+          } else if (forDisplayOnly && /\{\{#if\b/i.test(rawReplacement)) {
+            // Strip unresolved read-only macro conditional blocks (e.g. {{#if .preset_error}}...{{/if}})
+            // when no host macro engine is supplied so false setup warnings never leak into previews
+            next = result;
+          }
+        }
+        result = next;
       } catch {
         // Skip broken regex script safely
       }

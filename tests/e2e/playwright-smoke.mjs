@@ -20,6 +20,7 @@ const MOCK_SUB_CATALOG = {
   object: 'list',
   data: [
     { id: 'deepseek/deepseek-v4-flash', owned_by: 'deepseek' },
+    { id: 'deepseek/deepseek-v4-flash:thinking', owned_by: 'deepseek' },
     { id: 'deepseek/deepseek-v4-pro-0813', owned_by: 'deepseek' },
     { id: 'z-ai/glm-5.3-flash-uncensored', owned_by: 'z-ai' },
     { id: 'sub-only/veiled-calla-12b', owned_by: 'community' },
@@ -35,11 +36,31 @@ const MOCK_DETAILED_CATALOG = {
       context_length: 262144,
       pricing: { prompt: 0.1, completion: 0.4, currency: 'USD', unit: 'per_million_tokens' },
       capabilities: { reasoning: true, vision: false },
-      supported_parameters: ['temperature', 'top_p', 'min_p', 'presence_penalty', 'frequency_penalty', 'repetition_penalty'],
+      reasoning: { supported_efforts: ['none', 'high', 'max'], toggleable: true },
+      supported_parameters: [
+        'temperature',
+        'top_p',
+        'min_p',
+        'presence_penalty',
+        'frequency_penalty',
+        'repetition_penalty',
+        'reasoning_effort',
+        'include_reasoning',
+      ],
       sampling_parameters: {
         status: 'declared',
         supported_parameters: ['temperature', 'top_p', 'min_p', 'presence_penalty', 'frequency_penalty', 'repetition_penalty'],
       },
+      subscription: { included: true },
+    },
+    {
+      id: 'deepseek/deepseek-v4-flash:thinking',
+      name: 'DeepSeek V4 Flash (Thinking)',
+      context_length: 262144,
+      pricing: { prompt: 0.1, completion: 0.4, currency: 'USD', unit: 'per_million_tokens' },
+      capabilities: { reasoning: true, vision: false },
+      reasoning: { supported_efforts: ['none', 'high', 'max'], toggleable: true },
+      supported_parameters: ['temperature', 'reasoning_effort', 'include_reasoning'],
       subscription: { included: true },
     },
     {
@@ -68,7 +89,9 @@ const MOCK_DETAILED_CATALOG = {
       name: 'GLM 5.3 Flash Uncensored',
       context_length: 131072,
       pricing: { prompt: 0.08, completion: 0.32, currency: 'USD', unit: 'per_million_tokens' },
-      capabilities: { reasoning: false, vision: false },
+      capabilities: { reasoning: true, vision: false },
+      reasoning: { supported_efforts: ['low', 'high', 'max'], toggleable: false },
+      supported_parameters: ['include_reasoning', 'reasoning', 'reasoning_effort', 'temperature', 'top_p'],
       subscription: { included: true },
     },
     {
@@ -371,6 +394,8 @@ function startMockServer() {
           nanogpt_provider: '',
           nanogpt_payg_override: false,
           preset_settings_openai: 'Default',
+          reasoning_effort: 'none',
+          show_thoughts: false,
           temp_openai: 0.9,
           openai_max_tokens: 512,
           stream_openai: true,
@@ -436,6 +461,7 @@ function startMockServer() {
               model,
               messages,
               temperature: settings.temp_openai,
+              ...(settings.reasoning_effort ? { reasoning_effort: settings.reasoning_effort } : {}),
               stream: true,
               chat_completion_source: settings.chat_completion_source,
               nanogpt_payg_override: Boolean(settings.nanogpt_payg_override),
@@ -655,7 +681,7 @@ async function runSmokeTest() {
 
     // Wait for catalog load & automatic Preset-Auto-Guard Git healer
     await page.waitForSelector('.sna-curator-toolbar [data-sna-role="billing-badge"]');
-    await page.waitForFunction(() => window.SillyTavernNanoArena?.getState()?.catalogModels?.length === 7);
+    await page.waitForFunction(() => window.SillyTavernNanoArena?.getState()?.catalogModels?.length === 8);
     await page.waitForFunction(
       () => window.SillyTavernNanoArena?.getState()?.settings?.presetAutoGuardGitHealed === true,
     );
@@ -684,7 +710,7 @@ async function runSmokeTest() {
 
     // 2. Verify Curator v1.0.0 features: model_list sync, filter pills, Auto-PAYG Billing Guard
     const syncedListLen = await page.evaluate(() => window.__openaiMod.model_list.length);
-    assert.equal(syncedListLen, 7);
+    assert.equal(syncedListLen, 8);
 
     await page.click('.sna-curator-toolbar button[data-sna-tier="payg"]');
     await page.selectOption('#model_nanogpt_select', 'anthropic/claude-sonnet-4');
@@ -761,6 +787,27 @@ async function runSmokeTest() {
     assert.equal(curatorLayoutCheck.badgeWhiteSpace, 'nowrap', '.sna-badge must have white-space: nowrap');
     assert.ok(curatorLayoutCheck.btnHeight >= 44, `Expected touch target >= 44px, got ${curatorLayoutCheck.btnHeight}px`);
 
+    // Verify v2.2.2 distinct `🧠 Reasoning` vs `🔒 Reasoning Required` catalog badges!
+    const reasoningCatalogCheck = await page.evaluate(() => {
+      const flashCard = document.querySelector('[data-sna-model-card="deepseek/deepseek-v4-flash"]');
+      const thinkCard = document.querySelector('[data-sna-model-card="deepseek/deepseek-v4-flash:thinking"]');
+      const glmCard = document.querySelector('[data-sna-model-card="z-ai/glm-5.3-flash-uncensored"]');
+      return {
+        flashOpt: Boolean(flashCard?.querySelector('[data-sna-role="reasoning-opt-badge"]')),
+        thinkReq: thinkCard?.querySelector('[data-sna-role="reasoning-req-badge"]')?.textContent || '',
+        glmReq: glmCard?.querySelector('[data-sna-role="reasoning-req-badge"]')?.textContent || '',
+      };
+    });
+    assert.equal(reasoningCatalogCheck.flashOpt, true, 'DeepSeek V4 Flash should show optional 🧠 Reasoning badge');
+    assert.ok(
+      reasoningCatalogCheck.thinkReq.includes('Reasoning Required'),
+      'DeepSeek V4 Flash (Thinking) must show 🔒 Reasoning Required badge',
+    );
+    assert.ok(
+      reasoningCatalogCheck.glmReq.includes('Reasoning Required'),
+      'GLM 5.3 Flash Uncensored (toggleable: false) must show 🔒 Reasoning Required badge',
+    );
+
     const arenaLineup = [
       'deepseek/deepseek-v4-flash',
       'z-ai/glm-5.3-flash-uncensored',
@@ -771,6 +818,9 @@ async function runSmokeTest() {
         `[data-sna-component="curator-modal"] button[data-sna-modal-action="arena-toggle"][data-sna-model-id="${modelId}"]`,
       );
     }
+
+    // Verify per-slot reasoning selector up top in Arena Lineup: set Slot #1 (DeepSeek V4 Flash) to 'high'!
+    await page.selectOption('[data-sna-role="slot-reasoning-select"] >> nth=0', 'high');
 
     // Verify collapsible `⚔️ Arena Lineup (3/4)` toggle collapses & re-expands slot list cleanly
     await page.click('[data-sna-component="curator-modal"] button[data-sna-modal-action="toggle-lineup-collapse"]');
@@ -787,7 +837,7 @@ async function runSmokeTest() {
     await page.check('[data-sna-component="curator-modal"] input[data-sna-toggle="blindMode"]');
     await page.click('[data-sna-component="curator-modal"] button[data-sna-modal-action="close"]');
 
-    // 6. Set a 1-turn Director Note via Steering Bar, then launch 3-model Parallel Arena
+    // 6. Set a 1-turn Director Note via Steering Bar, tap chat-bar `⚔️3` (opens Curator & Lineup!), then launch 3-model Parallel Arena!
     await page.click('[data-sna-steer-action="toggle-note"]');
     await page.fill('[data-sna-role="director-note-input"]', 'Have her notice the mud on his boots');
     const hasDotBefore = await page.locator('[data-sna-steer-action="toggle-note"] .sna-active-dot').count();
@@ -795,8 +845,18 @@ async function runSmokeTest() {
 
     const preArenaReqCount = generationRequests.length;
     await page.fill('#send_textarea', 'Tell me a vivid tavern opening.');
-    const wallStart = Date.now();
+
+    // v2.2.2: Chat-bar `⚔️3` button opens Curator & Lineup rather than immediately starting generation!
     await page.click('[data-sna-component="sendbar-arena-btn"]');
+    await page.waitForSelector('[data-sna-component="curator-modal"]:not(.sna-hidden)');
+    assert.equal(
+      generationRequests.length,
+      preArenaReqCount,
+      'Tapping chat-bar ⚔️ button must open Curator & Lineup without firing generation immediately',
+    );
+
+    const wallStart = Date.now();
+    await page.click('[data-sna-component="curator-modal"] button[data-sna-modal-action="arena-launch"]');
 
     await page.waitForSelector('[data-sna-component="arena-drawer"]:not(.sna-hidden)');
     await page.waitForFunction(() => document.querySelectorAll('.sna-arena-card.sna-status-done').length === 3);
@@ -819,11 +879,26 @@ async function runSmokeTest() {
     const noteAfterArena = await page.evaluate(() => window.SillyTavernNanoArena.getDirectorNote());
     assert.equal(noteAfterArena, '', 'Director Note should auto-clear after Parallel Arena run');
 
-    // Verify per-model PAYG override on Arena requests
+    // Verify per-model PAYG override AND per-slot / auto-clamped reasoning_effort on Arena requests
     const reqByModel = new Map(arenaReqs.map((r) => [r.model, r]));
     assert.equal(reqByModel.get('deepseek/deepseek-v4-flash').nanogpt_payg_override, false);
+    assert.equal(
+      reqByModel.get('deepseek/deepseek-v4-flash').reasoning_effort,
+      'high',
+      'Per-slot reasoning dropdown should set reasoning_effort="high" on DeepSeek V4 Flash',
+    );
     assert.equal(reqByModel.get('z-ai/glm-5.3-flash-uncensored').nanogpt_payg_override, false);
+    assert.equal(
+      reqByModel.get('z-ai/glm-5.3-flash-uncensored').reasoning_effort,
+      'low',
+      'Reasoning-Required GLM 5.3 Flash must auto-clamp oai_settings.reasoning_effort="none" to "low"',
+    );
     assert.equal(reqByModel.get('anthropic/claude-sonnet-4').nanogpt_payg_override, true);
+    assert.equal(
+      reqByModel.get('anthropic/claude-sonnet-4').reasoning_effort,
+      undefined,
+      'Non-reasoning model must have stray reasoning_effort="none" stripped',
+    );
 
     // Verify Blind Mode masking
     const blindTitles = await page.evaluate(() =>
@@ -1151,7 +1226,7 @@ async function runSmokeTest() {
     await page.click('[data-sna-component="curator-modal"] button[data-sna-modal-action="self-update"]');
     await page.waitForFunction(() => {
       const t = document.querySelector('[data-sna-component="toast"]');
-      return t && t.textContent.includes('NanoArena v2.2.1 is already on the latest commit');
+      return t && t.textContent.includes('NanoArena v2.2.2 is already on the latest commit');
     });
     assert.equal(legacyCalls.updates.length, preUpdateCalls + 1, 'Expected /api/extensions/update called once');
 

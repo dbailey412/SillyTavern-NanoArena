@@ -4,6 +4,7 @@ import {
   EXTENSION_NAME,
   MAX_ARENA_MODELS,
 } from './constants.js';
+import { normalizeReasoningEffort } from './reasoning.js';
 
 let slotUidSeq = 1;
 
@@ -43,16 +44,23 @@ export function resolveEffectivePresetName(presetName, activePresetName = null) 
   return normalizePresetName(activePresetName) || '';
 }
 
-function makeSlotPairKey(modelId, presetName, activePresetName = null, samplerProfile = null) {
+function makeSlotPairKey(
+  modelId,
+  presetName,
+  activePresetName = null,
+  samplerProfile = null,
+  reasoningEffort = null,
+) {
   const effective = resolveEffectivePresetName(presetName, activePresetName);
   const profile = normalizeSamplerProfile(samplerProfile) || '';
-  return `${modelId}::${effective}::${profile}`;
+  const effort = normalizeReasoningEffort(reasoningEffort) || '';
+  return `${modelId}::${effective}::${profile}::${effort}`;
 }
 
 /**
  * Normalize & deduplicate Arena slots. Allows the SAME `modelId` across multiple
- * slots whenever their effective `presetName` OR `samplerProfile` differs, OR when
- * `allowDuplicatePairs` is enabled (e.g. `🎲 Sampler Spice` active!).
+ * slots whenever their effective `presetName`, `samplerProfile`, OR `reasoningEffort`
+ * differs, OR when `allowDuplicatePairs` is enabled (e.g. `🎲 Sampler Spice` active!).
  */
 export function dedupeArenaSlots(
   rawSlots,
@@ -69,24 +77,33 @@ export function dedupeArenaSlots(
     let modelId = '';
     let presetName = null;
     let samplerProfile = null;
+    let reasoningEffort = null;
     let id = '';
 
     if (typeof item === 'string') {
       modelId = item.trim();
       presetName = null;
       samplerProfile = null;
+      reasoningEffort = null;
       id = `slot-${i}`;
     } else if (item && typeof item === 'object') {
       modelId = typeof item.modelId === 'string' ? item.modelId.trim() : '';
       presetName = normalizePresetName(item.presetName);
       samplerProfile = normalizeSamplerProfile(item.samplerProfile);
+      reasoningEffort = normalizeReasoningEffort(item.reasoningEffort);
       id = typeof item.id === 'string' && item.id.trim() ? item.id.trim() : `slot-${i}`;
     }
 
     if (!modelId) continue;
 
     if (!allowDuplicatePairs) {
-      const pairKey = makeSlotPairKey(modelId, presetName, activePresetName, samplerProfile);
+      const pairKey = makeSlotPairKey(
+        modelId,
+        presetName,
+        activePresetName,
+        samplerProfile,
+        reasoningEffort,
+      );
       if (seenPairs.has(pairKey)) continue;
       seenPairs.add(pairKey);
     }
@@ -100,6 +117,7 @@ export function dedupeArenaSlots(
       id,
       modelId,
       presetName,
+      reasoningEffort,
     };
     if (samplerProfile) {
       slotObj.samplerProfile = samplerProfile;
@@ -165,6 +183,7 @@ function normalizePresets(presets) {
     const normalizedSlots = dedupeArenaSlots(rawSlots).map((s) => ({
       modelId: s.modelId,
       presetName: s.presetName,
+      ...(s.reasoningEffort ? { reasoningEffort: s.reasoningEffort } : {}),
       ...(s.samplerProfile ? { samplerProfile: s.samplerProfile } : {}),
     }));
 
@@ -366,6 +385,7 @@ export function addArenaSlot(
     modelId,
     presetName = null,
     samplerProfile = null,
+    reasoningEffort = null,
     activePresetName = null,
     availablePresets = [],
   } = {},
@@ -379,10 +399,25 @@ export function addArenaSlot(
 
   const allowDuplicates = normalizeSamplerSpiceMode(settings?.samplerSpiceMode) !== 'off';
   const cleanProfile = normalizeSamplerProfile(samplerProfile);
+  const cleanEffort = normalizeReasoningEffort(reasoningEffort);
   let chosenPreset = normalizePresetName(presetName);
-  let targetKey = makeSlotPairKey(cleanModel, chosenPreset, activePresetName, cleanProfile);
+  let targetKey = makeSlotPairKey(
+    cleanModel,
+    chosenPreset,
+    activePresetName,
+    cleanProfile,
+    cleanEffort,
+  );
   const existingKeys = new Set(
-    slots.map((s) => makeSlotPairKey(s.modelId, s.presetName, activePresetName, s.samplerProfile)),
+    slots.map((s) =>
+      makeSlotPairKey(
+        s.modelId,
+        s.presetName,
+        activePresetName,
+        s.samplerProfile,
+        s.reasoningEffort,
+      ),
+    ),
   );
 
   // If the requested pair is a duplicate and caller provided availablePresets (e.g. "+ Same Model"),
@@ -396,7 +431,13 @@ export function addArenaSlot(
     for (const candidatePreset of availablePresets) {
       const norm = normalizePresetName(candidatePreset);
       if (!norm) continue;
-      const candKey = makeSlotPairKey(cleanModel, norm, activePresetName, cleanProfile);
+      const candKey = makeSlotPairKey(
+        cleanModel,
+        norm,
+        activePresetName,
+        cleanProfile,
+        cleanEffort,
+      );
       if (!existingKeys.has(candKey)) {
         chosenPreset = norm;
         targetKey = candKey;
@@ -413,6 +454,7 @@ export function addArenaSlot(
     id: makeSlotId('slot'),
     modelId: cleanModel,
     presetName: chosenPreset,
+    reasoningEffort: cleanEffort,
     ...(cleanProfile ? { samplerProfile: cleanProfile } : {}),
   };
   settings.arenaSlots = [...slots, slot];
@@ -449,6 +491,7 @@ export function updateArenaSlotPreset(settings, slotId, presetName, activePreset
     effectiveNew,
     activePresetName,
     target.samplerProfile,
+    target.reasoningEffort,
   );
 
   const duplicate =
@@ -456,13 +499,34 @@ export function updateArenaSlotPreset(settings, slotId, presetName, activePreset
     slots.some(
       (s) =>
         s.id !== slotId &&
-        makeSlotPairKey(s.modelId, s.presetName, activePresetName, s.samplerProfile) === nextKey,
+        makeSlotPairKey(
+          s.modelId,
+          s.presetName,
+          activePresetName,
+          s.samplerProfile,
+          s.reasoningEffort,
+        ) === nextKey,
     );
   if (duplicate) {
     return { updated: false, reason: 'duplicate' };
   }
 
   target.presetName = effectiveNew;
+  syncArenaModelsFromSlots(settings);
+  return { updated: true, slot: target };
+}
+
+export function updateArenaSlotReasoning(
+  settings,
+  slotId,
+  reasoningEffort,
+  activePresetName = null,
+) {
+  const slots = getArenaSlots(settings, activePresetName);
+  const target = slots.find((s) => s.id === slotId);
+  if (!target) return { updated: false, reason: 'not_found' };
+
+  target.reasoningEffort = normalizeReasoningEffort(reasoningEffort);
   syncArenaModelsFromSlots(settings);
   return { updated: true, slot: target };
 }
@@ -497,6 +561,7 @@ export function saveArenaPreset(settings, name, slotsOrModels = settings.arenaSl
   const cleanSlots = dedupeArenaSlots(slotsOrModels, null, { allowDuplicatePairs }).map((s) => ({
     modelId: s.modelId,
     presetName: s.presetName,
+    ...(s.reasoningEffort ? { reasoningEffort: s.reasoningEffort } : {}),
     ...(s.samplerProfile ? { samplerProfile: s.samplerProfile } : {}),
   }));
   const cleanModels = cleanSlots.map((s) => s.modelId);
@@ -536,6 +601,7 @@ export function applyArenaPreset(settings, presetId, activePresetName = null) {
       id: `slot-${idx}`,
       modelId: s.modelId,
       presetName: s.presetName ?? null,
+      reasoningEffort: s.reasoningEffort ?? null,
       ...(s.samplerProfile ? { samplerProfile: s.samplerProfile } : {}),
     })),
     activePresetName,

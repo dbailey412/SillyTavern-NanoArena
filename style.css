@@ -1787,3 +1787,28 @@
 .sna-card-footer-row {
   flex-wrap: wrap;
 }
+
+/* ==========================================================================
+   v2.2.2 Additions — Reasoning Required Badges, Per-Slot Reasoning & Salvage
+   ========================================================================== */
+
+.sna-badge-reasoning-req {
+  background: rgba(245, 158, 11, 0.2);
+  color: #fde68a;
+  border: 1px solid rgba(251, 191, 36, 0.52);
+}
+
+.sna-chip-reasoning {
+  background: rgba(139, 92, 246, 0.16);
+  color: #ddd6fe;
+  border: 1px solid rgba(167, 139, 250, 0.32);
+}
+
+.sna-slot-reasoning-select {
+  max-width: 138px;
+  min-height: 36px;
+}
+
+.sna-partial-banner {
+  margin-bottom: 10px;
+}

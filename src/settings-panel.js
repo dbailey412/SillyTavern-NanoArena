@@ -11,6 +11,7 @@ import {
   getActivePresetName,
   listAvailablePresets,
 } from './preset-assembler.js';
+import { getSlotReasoningSelectSpec } from './reasoning.js';
 import { SAMPLER_PROFILE_META } from './sampler-spice.js';
 import {
   addArenaSlot,
@@ -19,6 +20,7 @@ import {
   removeArenaSlot,
   saveExtensionSettings,
   updateArenaSlotPreset,
+  updateArenaSlotReasoning,
 } from './settings.js';
 
 function escapeHtml(str) {
@@ -108,6 +110,22 @@ export function createSettingsUiController({
     });
 
     settingsPanelEl.addEventListener('change', (event) => {
+      const slotReasoningSel = event.target.closest('[data-sna-settings-slot-reasoning]');
+      if (slotReasoningSel) {
+        const { settings, context, openaiMod } = getState();
+        const activePreset = getActivePresetName(context, openaiMod, doc);
+        updateArenaSlotReasoning(
+          settings,
+          slotReasoningSel.dataset.snaSettingsSlotReasoning,
+          slotReasoningSel.value || null,
+          activePreset,
+        );
+        saveExtensionSettings(context);
+        onSettingsChanged?.();
+        renderAll();
+        return;
+      }
+
       const slotPresetSel = event.target.closest('[data-sna-settings-slot-preset]');
       if (slotPresetSel) {
         const { settings, context, openaiMod } = getState();
@@ -191,6 +209,17 @@ export function createSettingsUiController({
                     `<option value="${escapeHtml(pName)}" ${s.presetName === pName ? 'selected' : ''}>${escapeHtml(pName)}</option>`,
                 ),
               ].join('');
+              const rSpec = getSlotReasoningSelectSpec(meta, s.modelId, s.reasoningEffort);
+              const reasoningControlHtml = rSpec.showSelect
+                ? `<select class="sna-select-compact sna-slot-reasoning-select" data-sna-settings-slot-reasoning="${escapeHtml(s.id)}" aria-label="Reasoning for Slot ${idx + 1}">${rSpec.options
+                    .map(
+                      (o) =>
+                        `<option value="${escapeHtml(o.value)}" ${o.value === rSpec.selectedValue ? 'selected' : ''}>${escapeHtml(o.label)}</option>`,
+                    )
+                    .join('')}</select>`
+                : rSpec.lockedBadgeOnly
+                  ? `<span class="sna-badge sna-badge-reasoning-req">${escapeHtml(rSpec.lockedLabel)}</span>`
+                  : '';
               return `
                 <div class="sna-slot-row sna-slot-row-compact">
                   <div class="sna-slot-row-info">
@@ -201,6 +230,7 @@ export function createSettingsUiController({
                   </div>
                   <div class="sna-slot-row-controls">
                     <select class="sna-select-compact" data-sna-settings-slot-preset="${escapeHtml(s.id)}">${opts}</select>
+                    ${reasoningControlHtml}
                     ${
                       slots.length < MAX_ARENA_MODELS
                         ? `<button type="button" class="sna-btn sna-btn-xs sna-btn-ghost" data-sna-settings-action="settings-add-same" data-sna-model-id="${escapeHtml(s.modelId)}" title="Add same model to compare presets">+ Same</button>`
@@ -391,12 +421,7 @@ export function createSettingsUiController({
       sendBarBtnEl.addEventListener('click', (event) => {
         event.preventDefault();
         event.stopPropagation();
-        const { settings: cur } = getState();
-        if ((cur.arenaModels?.length || 0) >= MIN_ARENA_MODELS) {
-          onLaunchArena?.();
-        } else {
-          onOpenCurator?.();
-        }
+        onOpenCurator?.();
       });
 
       const sendBtn = host.querySelector('#send_but');
@@ -411,8 +436,8 @@ export function createSettingsUiController({
     sendBarBtnEl.classList.toggle('sna-sendbar-armed', Boolean(settings.armedArenaMode));
     sendBarBtnEl.title =
       lineupCount >= MIN_ARENA_MODELS
-        ? `Run Parallel Arena (${lineupCount} models)${settings.armedArenaMode ? ' [Armed]' : ''}`
-        : 'Configure NanoGPT Curator & Parallel Arena';
+        ? `Open NanoGPT Curator & Arena Lineup (${lineupCount} armed)${settings.armedArenaMode ? ' [Send Armed]' : ''}`
+        : 'Open NanoGPT Curator & Parallel Arena';
     sendBarBtnEl.textContent = lineupCount >= MIN_ARENA_MODELS ? `⚔️${lineupCount}` : '⚔️';
   }
 

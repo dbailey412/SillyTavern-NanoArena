@@ -11,6 +11,7 @@ import {
 import { normalizeSamplerSpiceMode, saveExtensionSettings } from './settings.js';
 import { buildDonorsFromArenaRun, createStitchSession } from './stitch-engine.js';
 import { mountStitchWorkspace } from './stitch-ui.js';
+import { sharedWakeLock } from './wake-lock.js';
 
 function escapeHtml(str) {
   return String(str ?? '')
@@ -227,6 +228,7 @@ export function getCandidateDisplayMeta(cand, isBlindMasked) {
         : 'Blind Taste-Test · Model & preset hidden',
       tierBadge: '<span class="sna-badge sna-badge-muted">🙈 Blind</span>',
       presetBadge: '',
+      reasoningBadge: '',
       profileBadge: '',
       samplerBadge: '',
     };
@@ -248,6 +250,10 @@ export function getCandidateDisplayMeta(cand, isBlindMasked) {
     ? `<span class="sna-badge sna-badge-preset${cand.companionWarning ? ' sna-badge-warn' : ''}" data-sna-role="candidate-preset-badge"${warnTitle}>Preset: ${escapeHtml(effectivePreset)}${warnSuffix}</span>`
     : '';
 
+  const reasoningBadge = cand.reasoningLabel
+    ? `<span class="sna-badge ${cand.reasoningLabel.startsWith('🔒') ? 'sna-badge-reasoning-req' : 'sna-badge-muted'}" data-sna-role="candidate-reasoning-badge">${escapeHtml(cand.reasoningLabel)}</span>`
+    : '';
+
   const profileInfo = cand.samplerProfile ? SAMPLER_PROFILE_META[cand.samplerProfile] : null;
   const profileBadge = profileInfo
     ? `<span class="sna-badge sna-badge-sampler-profile" data-sna-role="candidate-profile-badge" title="${escapeHtml(profileInfo.label)}">${escapeHtml(profileInfo.badge)}</span>`
@@ -262,6 +268,7 @@ export function getCandidateDisplayMeta(cand, isBlindMasked) {
     subtitle: cand.modelId,
     tierBadge,
     presetBadge,
+    reasoningBadge,
     profileBadge,
     samplerBadge,
   };
@@ -625,6 +632,16 @@ export function createArenaDrawerController({
       const candId = btn.dataset.snaCandId;
       currentRun.abortCandidate(candId);
       render();
+      return;
+    }
+    if (action === 'retry-card') {
+      const candId = btn.dataset.snaCandId;
+      if (typeof currentRun?.retryCandidate === 'function') {
+        stitchDonorSignature = '';
+        void currentRun.retryCandidate(candId);
+        render();
+        startTicker();
+      }
       return;
     }
     if (action === 'reveal') {
@@ -1022,10 +1039,14 @@ export function createArenaDrawerController({
               hasOriginal && cand.isShowingRevised
                 ? `<div class="sna-revised-banner">✏️ Revised${cand.revisionFeedback ? `: "${escapeHtml(cand.revisionFeedback)}"` : ''}</div>`
                 : '';
+            const partialBanner =
+              cand.partial && cand.partialNotice
+                ? `<div class="sna-callout sna-callout-warn sna-partial-banner" data-sna-role="partial-banner">⚠️ ${escapeHtml(cand.partialNotice)}</div>`
+                : '';
             const contentHtml = renderedPreviewHtml
               ? renderedPreviewHtml
               : `<div class="sna-streaming-placeholder">Generating response…</div>`;
-            bodyHtml = `${reasoningHtml}${revisedBanner}<div class="sna-rp-content mes_text">${contentHtml}</div>`;
+            bodyHtml = `${reasoningHtml}${partialBanner}${revisedBanner}<div class="sna-rp-content mes_text">${contentHtml}</div>`;
           }
 
           const inlineReviseHtml =
@@ -1085,6 +1106,7 @@ export function createArenaDrawerController({
                 <div class="sna-card-badges">
                   ${meta.tierBadge}
                   ${meta.presetBadge}
+                  ${meta.reasoningBadge}
                   ${meta.profileBadge}
                   ${meta.samplerBadge}
                   <span class="sna-chip" data-sna-timer="${escapeHtml(cand.id)}">${elapsedStr}</span>
@@ -1101,11 +1123,16 @@ export function createArenaDrawerController({
               <div class="sna-card-footer">
                 ${
                   cand.status === 'streaming'
-                    ? `<button type="button" class="sna-btn sna-btn-danger sna-btn-block" data-sna-arena-action="abort-card" data-sna-cand-id="${escapeHtml(cand.id)}">■ Abort</button>`
+                    ? `<button type="button" class="sna-btn sna-btn-danger sna-btn-block" data-sna-arena-action="abort-card" data-sna-cand-id="${escapeHtml(cand.id)}">${cand.content && cand.content.trim().length > 0 ? '■ Stop &amp; Keep Draft' : '■ Abort'}</button>`
                     : `
                       <div class="sna-card-footer-row">
                         <button type="button" class="sna-btn sna-btn-primary sna-card-pick-btn" data-sna-arena-action="pick" data-sna-cand-id="${escapeHtml(cand.id)}" ${canPick && !rst.streaming ? '' : 'disabled'}>✓ Choose</button>
                         <button type="button" class="sna-btn sna-btn-sm ${rst.open ? 'sna-btn-accent' : ''}" data-sna-arena-action="revise-toggle" data-sna-cand-id="${escapeHtml(cand.id)}" ${canPick ? '' : 'disabled'}>✏️ Revise</button>
+                        ${
+                          typeof currentRun?.retryCandidate === 'function'
+                            ? `<button type="button" class="sna-btn sna-btn-sm ${cand.partial || cand.status === 'error' || cand.status === 'aborted' ? 'sna-btn-accent' : 'sna-btn-ghost'}" data-sna-arena-action="retry-card" data-sna-cand-id="${escapeHtml(cand.id)}" title="Re-run just this candidate slot">🔄 Retry</button>`
+                            : ''
+                        }
                         ${
                           canPick &&
                           !isBlindMasked &&
@@ -1157,6 +1184,9 @@ export function createArenaDrawerController({
   function close() {
     stopTicker();
     abortAllRevises();
+    if (currentRun?.id) {
+      void sharedWakeLock.release(currentRun.id);
+    }
     currentRun = null;
     stitchModeActive = false;
     stitchSession = null;

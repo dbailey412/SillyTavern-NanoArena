@@ -13,6 +13,7 @@ import {
 } from './preset-assembler.js';
 
 export { sanitizeOpenAiMessages };
+import { applyModelReasoningGuard, normalizeReasoningEffort } from './reasoning.js';
 import {
   SAMPLER_PROFILE_META,
   applySamplerOverridesToPayload,
@@ -27,6 +28,7 @@ import {
   saveExtensionSettings,
 } from './settings.js';
 import { classifyGenerationError, readChatCompletionResponse } from './sse-parser.js';
+import { sharedWakeLock } from './wake-lock.js';
 
 /**
  * Mapping from SillyTavern `chat_completion_source` to its corresponding
@@ -447,6 +449,8 @@ export async function buildSwipeCommitData({
         reasoning: cand.reasoning || '',
         arena_tier: cand.tier || 'unknown',
         ...(effectivePreset ? { preset: effectivePreset } : {}),
+        ...(cand.effectiveReasoningEffort ? { reasoning_effort: cand.effectiveReasoningEffort } : {}),
+        ...(cand.partial ? { partial: true } : {}),
         ...(cand.samplerProfile ? { sampler_profile: cand.samplerProfile } : {}),
         ...(cand.samplerSummary ? { sampler_summary: cand.samplerSummary } : {}),
         ...(hasOverrides ? { sampler_overrides: { ...cand.samplerOverrides } } : {}),
@@ -626,6 +630,8 @@ export async function launchParallelArenaRun({
   skipUserSubmit = false,
   spiceModeOverride = null,
   rng = Math.random,
+  chunkTimeoutMs = 75000,
+  wakeGraceMs = 6000,
 }) {
   const baseOai = getOaiSettings(context, openaiMod) || {};
   const source = baseOai.chat_completion_source || 'nanogpt';
@@ -704,6 +710,7 @@ export async function launchParallelArenaRun({
     const presetObj = effectivePresetName ? getPresetObject(effectivePresetName, openaiMod) : null;
     const samplerProfile = normalizeSamplerProfile(slot.samplerProfile);
     const profileMeta = samplerProfile ? SAMPLER_PROFILE_META[samplerProfile] : null;
+    const reasoningEffort = normalizeReasoningEffort(slot.reasoningEffort);
 
     return {
       id: `cand-${idx}-${Date.now().toString(36)}`,
@@ -715,6 +722,9 @@ export async function launchParallelArenaRun({
       effectivePresetName,
       usesCustomPreset,
       presetObj,
+      reasoningEffort,
+      effectiveReasoningEffort: null,
+      reasoningLabel: '',
       samplerProfile,
       samplerProfileLabel: profileMeta?.label || '',
       samplerRegime: '',
@@ -726,6 +736,8 @@ export async function launchParallelArenaRun({
       priceShort: meta?.priceShort || '',
       contextLabel: meta?.contextLabel || '',
       status: 'streaming', // 'streaming' | 'done' | 'error' | 'aborted'
+      partial: false,
+      partialNotice: '',
       content: '',
       reasoning: '',
       wordCount: 0,
@@ -784,16 +796,27 @@ export async function launchParallelArenaRun({
     },
   };
 
-  onUpdate?.(runState);
-
   const headers =
     typeof context?.getRequestHeaders === 'function'
       ? context.getRequestHeaders()
       : { 'Content-Type': 'application/json' };
 
-  // Step 4: Fire all slot requests simultaneously via Promise.allSettled
-  const promises = candidates.map(async (cand) => {
+  const wakeToken = runState.id;
+  void sharedWakeLock.acquire(wakeToken);
+
+  function syncWakeLockForRun() {
+    const anyStreaming = candidates.some((c) => c.status === 'streaming');
+    if (anyStreaming) {
+      void sharedWakeLock.acquire(wakeToken);
+    } else {
+      void sharedWakeLock.release(wakeToken);
+    }
+  }
+
+  async function executeSingleCandidate(cand) {
     cand.startedAt = Date.now();
+    cand.finishedAt = null;
+    cand.elapsedMs = 0;
     try {
       const compiled = await compileSlotGenerationRequest({
         slot: { id: cand.slotId, modelId: cand.modelId, presetName: cand.presetName },
@@ -816,11 +839,13 @@ export async function launchParallelArenaRun({
         cand.presetObj = compiled.presetObj;
       }
 
-      // Apply model-aware coupled Sampler Spice or Sampler Arena profile if active
+      const modelMeta = catalogMap?.get(cand.modelId) || null;
       let payload = compiled.generateData;
+
+      // Apply model-aware coupled Sampler Spice or Sampler Arena profile if active
       const spiceResult = computeSlotSamplerSpice({
         modelId: cand.modelId,
-        modelMeta: catalogMap?.get(cand.modelId) || null,
+        modelMeta,
         baseSettings: compiled.slotSettings || baseOai,
         spiceMode,
         samplerProfile: cand.samplerProfile,
@@ -837,6 +862,22 @@ export async function launchParallelArenaRun({
           : { ...(spiceResult.samplerOverrides || {}) };
       }
 
+      // Apply per-slot reasoning choice & Reasoning-Required safety clamp (after Spice unless Spice set explicit effort)
+      const effectiveSlotEffort =
+        cand.reasoningEffort ||
+        (spiceResult.active && spiceResult.samplerOverrides?.reasoning_effort
+          ? spiceResult.samplerOverrides.reasoning_effort
+          : null);
+      const reasoningGuard = applyModelReasoningGuard(payload, {
+        modelId: cand.modelId,
+        modelMeta,
+        slotReasoningEffort: effectiveSlotEffort,
+        baseSettings: compiled.slotSettings || baseOai,
+      });
+      payload = reasoningGuard.generateData;
+      cand.effectiveReasoningEffort = reasoningGuard.effectiveEffort || null;
+      cand.reasoningLabel = reasoningGuard.appliedLabel || '';
+
       const response = await fetchImpl('/api/backends/chat-completions/generate', {
         method: 'POST',
         headers,
@@ -845,6 +886,10 @@ export async function launchParallelArenaRun({
       });
 
       const result = await readChatCompletionResponse(response, {
+        signal: cand.abortController.signal,
+        chunkTimeoutMs,
+        wakeGraceMs,
+        doc,
         onDelta({ content, reasoning }) {
           cand.content = content;
           cand.reasoning = reasoning;
@@ -859,6 +904,9 @@ export async function launchParallelArenaRun({
       cand.wordCount = countWords(result.content);
       cand.finishedAt = Date.now();
       cand.elapsedMs = cand.finishedAt - cand.startedAt;
+      cand.partial = false;
+      cand.partialNotice = '';
+      cand.error = null;
 
       if (!cand.content.trim()) {
         cand.status = 'error';
@@ -875,15 +923,55 @@ export async function launchParallelArenaRun({
       cand.finishedAt = Date.now();
       cand.elapsedMs = cand.finishedAt - cand.startedAt;
       const classified = classifyGenerationError(err, { tier: cand.tier, source });
-      cand.status = classified.aborted ? 'aborted' : 'error';
-      cand.error = classified;
+
+      // Salvage partial prose whenever non-empty text was already streamed!
+      if (typeof cand.content === 'string' && cand.content.trim().length > 0) {
+        cand.wordCount = countWords(cand.content);
+        cand.status = 'done';
+        cand.partial = true;
+        cand.error = null;
+        cand.partialNotice = classified.aborted
+          ? 'Stopped early — partial draft preserved (choose, revise, or retry).'
+          : classified.stalled
+            ? 'Stream interrupted while screen was off — partial draft preserved.'
+            : `Stream interrupted (${classified.title}) — partial draft preserved.`;
+      } else {
+        cand.partial = false;
+        cand.partialNotice = '';
+        cand.status = classified.aborted ? 'aborted' : 'error';
+        cand.error = classified;
+      }
     } finally {
+      syncWakeLockForRun();
       onUpdate?.(runState);
     }
-  });
+  }
+
+  runState.retryCandidate = async (candId) => {
+    const target = candidates.find((c) => c.id === candId);
+    if (!target || target.status === 'streaming') return null;
+    target.status = 'streaming';
+    target.partial = false;
+    target.partialNotice = '';
+    target.error = null;
+    target.content = '';
+    target.reasoning = '';
+    target.wordCount = 0;
+    target.abortController = new AbortController();
+    syncWakeLockForRun();
+    onUpdate?.(runState);
+    await executeSingleCandidate(target);
+    return target;
+  };
+
+  onUpdate?.(runState);
+
+  // Step 4: Fire all slot requests simultaneously via Promise.allSettled
+  const promises = candidates.map((cand) => executeSingleCandidate(cand));
 
   const completionPromise = Promise.allSettled(promises).then(() => {
     runState.finishedAt = Date.now();
+    syncWakeLockForRun();
     onUpdate?.(runState);
     return runState;
   });

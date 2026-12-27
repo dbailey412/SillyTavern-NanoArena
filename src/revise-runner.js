@@ -5,8 +5,10 @@ import {
 } from './arena-runner.js';
 import { DEFAULT_REVISE_HELPER_MODEL_ID } from './constants.js';
 import { getOaiSettings } from './curator-sync.js';
+import { applyModelReasoningGuard } from './reasoning.js';
 import { readChatCompletionResponse } from './sse-parser.js';
 import { findLatestAssistantMessage } from './stitch-engine.js';
+import { sharedWakeLock } from './wake-lock.js';
 
 /**
  * Build surgical revision system + user messages.
@@ -193,13 +195,20 @@ export async function runSurgicalRevise({
     userName: context?.name1 || 'User',
   });
 
-  const { generateData } = await buildModelGenerationRequest({
+  const built = await buildModelGenerationRequest({
     modelId: target.modelId,
     tier: target.tier,
     messages,
     baseOaiSettings: baseOai,
     openaiMod,
   });
+
+  const guarded = applyModelReasoningGuard(built.generateData, {
+    modelId: target.modelId,
+    modelMeta: catalogMap?.get?.(target.modelId) || null,
+    baseSettings: baseOai,
+  });
+  const generateData = guarded.generateData;
 
   if (target.forcePaygOff && target.source === 'nanogpt') {
     generateData.nanogpt_payg_override = false;
@@ -210,23 +219,29 @@ export async function runSurgicalRevise({
       ? context.getRequestHeaders()
       : { 'Content-Type': 'application/json' };
 
-  const response = await fetchImpl('/api/backends/chat-completions/generate', {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(generateData),
-    signal,
-  });
+  const wakeToken = `revise-${Date.now().toString(36)}`;
+  void sharedWakeLock.acquire(wakeToken);
+  try {
+    const response = await fetchImpl('/api/backends/chat-completions/generate', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(generateData),
+      signal,
+    });
 
-  const result = await readChatCompletionResponse(response, { onDelta });
-  return {
-    content: result.content,
-    reasoning: result.reasoning,
-    modelId: target.modelId,
-    tier: target.tier,
-    mode: target.mode,
-    source: target.source,
-    generateData,
-  };
+    const result = await readChatCompletionResponse(response, { onDelta, signal });
+    return {
+      content: result.content,
+      reasoning: result.reasoning,
+      modelId: target.modelId,
+      tier: target.tier,
+      mode: target.mode,
+      source: target.source,
+      generateData,
+    };
+  } finally {
+    void sharedWakeLock.release(wakeToken);
+  }
 }
 
 /**
@@ -264,13 +279,20 @@ export async function runExpandOutline({
     userName: context?.name1 || 'User',
   });
 
-  const { generateData } = await buildModelGenerationRequest({
+  const built = await buildModelGenerationRequest({
     modelId: target.modelId,
     tier: target.tier,
     messages,
     baseOaiSettings: baseOai,
     openaiMod,
   });
+
+  const guarded = applyModelReasoningGuard(built.generateData, {
+    modelId: target.modelId,
+    modelMeta: catalogMap?.get?.(target.modelId) || null,
+    baseSettings: baseOai,
+  });
+  const generateData = guarded.generateData;
 
   if (target.forcePaygOff && target.source === 'nanogpt') {
     generateData.nanogpt_payg_override = false;
@@ -281,22 +303,28 @@ export async function runExpandOutline({
       ? context.getRequestHeaders()
       : { 'Content-Type': 'application/json' };
 
-  const response = await fetchImpl('/api/backends/chat-completions/generate', {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(generateData),
-    signal,
-  });
+  const wakeToken = `expand-${Date.now().toString(36)}`;
+  void sharedWakeLock.acquire(wakeToken);
+  try {
+    const response = await fetchImpl('/api/backends/chat-completions/generate', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(generateData),
+      signal,
+    });
 
-  const result = await readChatCompletionResponse(response, { onDelta });
-  return {
-    content: result.content,
-    reasoning: result.reasoning,
-    modelId: target.modelId,
-    tier: target.tier,
-    mode: target.mode,
-    source: target.source,
-  };
+    const result = await readChatCompletionResponse(response, { onDelta, signal });
+    return {
+      content: result.content,
+      reasoning: result.reasoning,
+      modelId: target.modelId,
+      tier: target.tier,
+      mode: target.mode,
+      source: target.source,
+    };
+  } finally {
+    void sharedWakeLock.release(wakeToken);
+  }
 }
 
 /**

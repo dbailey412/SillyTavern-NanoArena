@@ -140,9 +140,135 @@ export function parseNonStreamingJson(json) {
 }
 
 /**
+ * Read a single chunk from `reader.read()` with an inactivity + wake-from-sleep watchdog
+ * so Android WebView background suspension (screen-off) never hangs an SSE stream forever.
+ */
+async function readChunkWithWatchdog(
+  reader,
+  {
+    signal = null,
+    chunkTimeoutMs = 75000,
+    wakeGraceMs = 6000,
+    doc = globalThis.document,
+  } = {},
+) {
+  if (!chunkTimeoutMs && !wakeGraceMs && !signal) {
+    return reader.read();
+  }
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let timer = null;
+    let sawHidden = doc?.visibilityState === 'hidden';
+
+    const cleanup = () => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (typeof doc?.removeEventListener === 'function') {
+        doc.removeEventListener('visibilitychange', onVisibilityChange);
+      }
+      if (signal && typeof signal.removeEventListener === 'function') {
+        signal.removeEventListener('abort', onAbort);
+      }
+    };
+
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      try {
+        void reader.cancel?.(err);
+      } catch {
+        // Ignore cancel failure on half-closed WebView stream
+      }
+      reject(err);
+    };
+
+    const armTimer = (ms, reason) => {
+      if (timer !== null) clearTimeout(timer);
+      if (!ms || ms <= 0) return;
+      timer = setTimeout(() => {
+        // If screen is currently off/hidden, wait until user wakes the screen before declaring stall
+        if (doc?.visibilityState === 'hidden') {
+          sawHidden = true;
+          armTimer(chunkTimeoutMs, reason);
+          return;
+        }
+        const stallErr = new Error(
+          reason === 'wake'
+            ? 'Stream disconnected while screen was off.'
+            : 'Stream stalled waiting for model tokens.',
+        );
+        stallErr.name = 'StreamStallError';
+        stallErr.stalled = true;
+        stallErr.stallReason = reason;
+        fail(stallErr);
+      }, ms);
+    };
+
+    function onVisibilityChange() {
+      if (doc?.visibilityState === 'hidden') {
+        sawHidden = true;
+      } else if (doc?.visibilityState === 'visible' && sawHidden) {
+        // Screen just woke up — give live buffered chunks a short grace window, then release frozen streams!
+        armTimer(wakeGraceMs || 6000, 'wake');
+      }
+    }
+
+    function onAbort() {
+      const abortErr =
+        signal?.reason instanceof Error
+          ? signal.reason
+          : Object.assign(new Error('Aborted'), { name: 'AbortError' });
+      fail(abortErr);
+    }
+
+    if (signal?.aborted) {
+      onAbort();
+      return;
+    }
+
+    if (typeof doc?.addEventListener === 'function') {
+      doc.addEventListener('visibilitychange', onVisibilityChange);
+    }
+    if (signal && typeof signal.addEventListener === 'function') {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    armTimer(chunkTimeoutMs, 'timeout');
+
+    reader.read().then(
+      (res) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(res);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      },
+    );
+  });
+}
+
+/**
  * Consume a Fetch `Response` (streaming SSE or JSON) and deliver incremental updates.
  */
-export async function readChatCompletionResponse(response, { onDelta } = {}) {
+export async function readChatCompletionResponse(
+  response,
+  {
+    onDelta,
+    signal = null,
+    chunkTimeoutMs = 75000,
+    wakeGraceMs = 6000,
+    doc = globalThis.document,
+  } = {},
+) {
   const contentType = String(response.headers?.get?.('content-type') || '').toLowerCase();
 
   if (!response.ok) {
@@ -193,7 +319,12 @@ export async function readChatCompletionResponse(response, { onDelta } = {}) {
     });
 
     while (true) {
-      const { value, done } = await reader.read();
+      const { value, done } = await readChunkWithWatchdog(reader, {
+        signal,
+        chunkTimeoutMs,
+        wakeGraceMs,
+        doc,
+      });
       if (done) break;
       const chunk = decoder.decode(value, { stream: true });
       parser.feed(chunk);
@@ -242,12 +373,23 @@ export function classifyGenerationError(err, { tier = null, source = 'nanogpt' }
   const message = String(err?.message || err || 'Request failed');
   const lower = message.toLowerCase();
 
+  if (err?.stalled || err?.name === 'StreamStallError') {
+    return {
+      title: 'Stream Interrupted (Screen Sleep / Timeout)',
+      message,
+      hint: 'Android pauses WebView network streams while the screen is off. Tap 🔄 Retry on this card to regenerate it.',
+      aborted: false,
+      stalled: true,
+    };
+  }
+
   if (err?.name === 'AbortError' || lower.includes('aborted')) {
     return {
       title: 'Cancelled',
       message: 'Generation cancelled by user.',
       hint: '',
       aborted: true,
+      stalled: false,
     };
   }
 

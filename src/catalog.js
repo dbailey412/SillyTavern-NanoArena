@@ -4,6 +4,7 @@ import {
   NANOGPT_DETAILED_URL,
   NANOGPT_SUB_URL,
 } from './constants.js';
+import { classifyModelReasoning, compactModelReasoningRaw } from './reasoning.js';
 
 /**
  * Regex matching dated snapshot tokens inside model IDs:
@@ -285,6 +286,21 @@ export function mergeNanoGptCatalogs(subResponse, detailedResponse) {
     const isSub = subIds.size > 0 ? subIds.has(raw.id) : Boolean(raw.subscription?.included);
     const tier = isSub ? 'sub' : 'payg';
     const priceInfo = formatModelPricing(raw.pricing, tier);
+    const compactReasoning = compactModelReasoningRaw(raw);
+    const supportedParams = Array.isArray(raw.supported_parameters)
+      ? [...new Set(raw.supported_parameters.filter((p) => typeof p === 'string'))]
+      : null;
+    const compactSp = compactSamplingParameters(raw.sampling_parameters);
+    const reasoningInfo = classifyModelReasoning(
+      {
+        id: raw.id,
+        capabilities: raw.capabilities,
+        reasoning: compactReasoning,
+        supported_parameters: supportedParams,
+        sampling_parameters: compactSp,
+      },
+      raw.id,
+    );
 
     byId.set(raw.id, {
       id: raw.id,
@@ -297,12 +313,12 @@ export function mergeNanoGptCatalogs(subResponse, detailedResponse) {
       max_output_tokens: typeof raw.max_output_tokens === 'number' ? raw.max_output_tokens : null,
       pricing: raw.pricing || null,
       capabilities: raw.capabilities || {},
+      reasoning: compactReasoning,
+      reasoningInfo,
       architecture: raw.architecture || null,
       subscription: raw.subscription || { included: isSub },
-      supported_parameters: Array.isArray(raw.supported_parameters)
-        ? [...new Set(raw.supported_parameters.filter((p) => typeof p === 'string'))]
-        : null,
-      sampling_parameters: compactSamplingParameters(raw.sampling_parameters),
+      supported_parameters: supportedParams,
+      sampling_parameters: compactSp,
       icon_url: raw.icon_url || null,
       retirement_date: raw.retirement_date || null,
       tier,
@@ -319,6 +335,7 @@ export function mergeNanoGptCatalogs(subResponse, detailedResponse) {
   for (const raw of subList) {
     if (!raw?.id || byId.has(raw.id)) continue;
     const priceInfo = formatModelPricing(null, 'sub');
+    const subReasoningInfo = classifyModelReasoning(raw, raw.id);
     byId.set(raw.id, {
       id: raw.id,
       name: raw.name || deriveDisplayName(raw.id),
@@ -330,6 +347,8 @@ export function mergeNanoGptCatalogs(subResponse, detailedResponse) {
       max_output_tokens: null,
       pricing: null,
       capabilities: {},
+      reasoning: null,
+      reasoningInfo: subReasoningInfo,
       architecture: null,
       subscription: { included: true },
       supported_parameters: null,
@@ -466,7 +485,7 @@ export function readCatalogCache(storage = globalThis.localStorage, now = Date.n
     const raw = storage.getItem(CATALOG_CACHE_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw);
-    if (!parsed || parsed.version !== 2 || !Array.isArray(parsed.models) || typeof parsed.fetchedAt !== 'number') {
+    if (!parsed || parsed.version !== 3 || !Array.isArray(parsed.models) || typeof parsed.fetchedAt !== 'number') {
       return null;
     }
     const isFresh = now - parsed.fetchedAt < CATALOG_CACHE_TTL_MS;
@@ -480,7 +499,7 @@ export function writeCatalogCache(models, storage = globalThis.localStorage, now
   try {
     if (!storage) return;
     const payload = {
-      version: 2,
+      version: 3,
       fetchedAt: now,
       models,
     };
