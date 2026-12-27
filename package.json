@@ -1,6 +1,6 @@
 {
   "name": "sillytavern-nanoarena",
-  "version": "2.2.3",
+  "version": "2.2.4",
   "private": true,
   "type": "module",
   "description": "NanoGPT Catalog Curator, Auto-PAYG Billing Guard, Parallel Multi-Model, Per-Preset & Coupled Sampler Arena, Mobile Stitcher, Surgical Revise, Composer Steering Bar, and 1-Tap Self-Update for SillyTavern and TauriTavern.",

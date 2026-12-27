@@ -4,12 +4,20 @@ import {
   DISPLAY_REGEX_INFO_TEXT,
   applyPresetOutputRegexes,
 } from './preset-assembler.js';
+import {
+  getSlotReasoningSelectSpec,
+  normalizeReasoningEffort,
+} from './reasoning.js';
 import { runSurgicalRevise } from './revise-runner.js';
 import {
   SAMPLER_PROFILE_META,
   applySamplersToActiveSettings,
 } from './sampler-spice.js';
-import { normalizeSamplerSpiceMode, saveExtensionSettings } from './settings.js';
+import {
+  normalizeSamplerSpiceMode,
+  saveExtensionSettings,
+  updateArenaSlotReasoning,
+} from './settings.js';
 import { buildDonorsFromArenaRun, createStitchSession } from './stitch-engine.js';
 import { mountStitchWorkspace } from './stitch-ui.js';
 import { sharedWakeLock } from './wake-lock.js';
@@ -906,7 +914,11 @@ export function formatRpHtml(rawText, { scopeSelector = '' } = {}) {
  * In Blind Mode, model name, preset name, AND sampler recipe/profile labels are ALL
  * masked until revealed or picked!
  */
-export function getCandidateDisplayMeta(cand, isBlindMasked) {
+export function getCandidateDisplayMeta(
+  cand,
+  isBlindMasked,
+  { catalogMap = null, source = 'nanogpt' } = {},
+) {
   if (isBlindMasked) {
     const hasSampler = Boolean(cand?.samplerSummary || cand?.samplerProfile);
     return {
@@ -938,9 +950,27 @@ export function getCandidateDisplayMeta(cand, isBlindMasked) {
     ? `<span class="sna-badge sna-badge-preset${cand.companionWarning ? ' sna-badge-warn' : ''}" data-sna-role="candidate-preset-badge"${warnTitle}>Preset: ${escapeHtml(effectivePreset)}${warnSuffix}</span>`
     : '';
 
-  const reasoningBadge = cand.reasoningLabel
-    ? `<span class="sna-badge ${cand.reasoningLabel.startsWith('🔒') ? 'sna-badge-reasoning-req' : 'sna-badge-muted'}" data-sna-role="candidate-reasoning-badge">${escapeHtml(cand.reasoningLabel)}</span>`
-    : '';
+  const modelMeta = catalogMap?.get?.(cand.modelId) || null;
+  const rSpec = getSlotReasoningSelectSpec(
+    modelMeta,
+    cand.modelId,
+    cand.reasoningEffort ?? cand.effectiveReasoningEffort ?? null,
+    { source },
+  );
+  let reasoningBadge = '';
+  if (rSpec.showSelect) {
+    const optsHtml = rSpec.options
+      .map(
+        (opt) =>
+          `<option value="${escapeHtml(opt.value)}" ${opt.value === rSpec.selectedValue ? 'selected' : ''}>${escapeHtml(opt.label)}</option>`,
+      )
+      .join('');
+    reasoningBadge = `<select class="sna-slot-reasoning-select sna-card-reasoning-select" data-sna-role="card-reasoning-select" data-sna-cand-id="${escapeHtml(cand.id)}" ${cand.status === 'streaming' ? 'disabled' : ''} title="Adjust reasoning effort for this card, then tap Retry">${optsHtml}</select>`;
+  } else if (cand.reasoningLabel) {
+    reasoningBadge = `<span class="sna-badge ${cand.reasoningLabel.startsWith('🔒') ? 'sna-badge-reasoning-req' : 'sna-badge-muted'}" data-sna-role="candidate-reasoning-badge">${escapeHtml(cand.reasoningLabel)}</span>`;
+  } else if (rSpec.lockedBadgeOnly) {
+    reasoningBadge = `<span class="sna-badge sna-badge-reasoning-req" data-sna-role="candidate-reasoning-badge">${escapeHtml(rSpec.lockedLabel)}</span>`;
+  }
 
   const profileInfo = cand.samplerProfile ? SAMPLER_PROFILE_META[cand.samplerProfile] : null;
   const profileBadge = profileInfo
@@ -1181,6 +1211,28 @@ export function createArenaDrawerController({
     });
 
     drawerEl.addEventListener('change', (event) => {
+      const cardReasonSel = event.target.closest('select[data-sna-role="card-reasoning-select"]');
+      if (cardReasonSel && currentRun) {
+        const candId = cardReasonSel.dataset.snaCandId;
+        const cand = currentRun.candidates.find((c) => c.id === candId);
+        if (cand) {
+          const nextEffort = normalizeReasoningEffort(cardReasonSel.value);
+          cand.reasoningEffort = nextEffort;
+          const { settings, context } = getState();
+          if (cand.slotId && Array.isArray(settings?.arenaSlots)) {
+            updateArenaSlotReasoning(settings, cand.slotId, nextEffort);
+            saveExtensionSettings(context);
+          }
+          onPersistRun?.(currentRun, { immediate: true });
+          showToast(
+            nextEffort
+              ? `🧠 ${cand.modelName || cand.modelId}: reasoning set to ${nextEffort} — tap 🔄 Retry to re-run.`
+              : `🧠 ${cand.modelName || cand.modelId}: reasoning set to Auto — tap 🔄 Retry to re-run.`,
+          );
+        }
+        return;
+      }
+
       const spiceSel = event.target.closest('select[data-sna-arena-select="samplerSpiceMode"]');
       if (spiceSel) {
         const { settings, context } = getState();
@@ -1926,19 +1978,27 @@ export function createArenaDrawerController({
     el.className = `sna-arena-card ${isMobileActive ? 'sna-arena-card-active' : ''} sna-status-${cand.status}`;
 
     // 1. Header identity & badges (only update if metadata/blind state changed)
+    const { catalogMap } = getState();
     const headerSig = [
       isBlindMasked ? 1 : 0,
+      cand.status === 'streaming' ? 1 : 0,
       cand.tier,
       cand.priceShort,
       cand.effectivePresetName,
+      cand.reasoningEffort || '',
+      cand.effectiveReasoningEffort || '',
       cand.reasoningLabel,
       cand.samplerProfile,
       cand.samplerSummary,
       cand.companionWarning?.kind || '',
+      catalogMap?.has?.(cand.modelId) ? 1 : 0,
     ].join('|');
     if (headerSig !== cache.headerSig) {
       cache.headerSig = headerSig;
-      const meta = getCandidateDisplayMeta(cand, isBlindMasked);
+      const meta = getCandidateDisplayMeta(cand, isBlindMasked, {
+        catalogMap,
+        source: currentRun?.source || 'nanogpt',
+      });
       ref.titleEl.textContent = meta.title;
       ref.subtitleEl.textContent = meta.subtitle;
       ref.metaBadgesEl.innerHTML = [

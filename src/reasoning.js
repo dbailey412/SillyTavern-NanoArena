@@ -32,6 +32,39 @@ const EFFORT_LABELS = Object.freeze({
   max: 'Max',
 });
 
+/**
+ * SillyTavern's `/api/backends/chat-completions/generate` for `chat_completion_source === 'nanogpt'`
+ * shifts `reasoning_effort` down by one tier and throws `Unsupported NanoGPT reasoning_effort: <val>`
+ * for any value outside `min | low | medium | high | max`:
+ *   ST 'min'    -> NanoGPT 'none'
+ *   ST 'low'    -> NanoGPT 'minimal'
+ *   ST 'medium' -> NanoGPT 'low'
+ *   ST 'high'   -> NanoGPT 'medium'
+ *   ST 'max'    -> NanoGPT 'high'
+ */
+export const ST_TO_NANOGPT_WIRE_EFFORT = Object.freeze({
+  min: 'none',
+  low: 'minimal',
+  medium: 'low',
+  high: 'medium',
+  max: 'high',
+});
+
+export const NANOGPT_WIRE_TO_ST_EFFORT = Object.freeze({
+  none: 'min',
+  minimal: 'low',
+  low: 'medium',
+  medium: 'high',
+  high: 'max',
+});
+
+const NANOGPT_REACHABLE_POSITIVE_EFFORTS = Object.freeze([
+  'minimal',
+  'low',
+  'medium',
+  'high',
+]);
+
 const THINKING_LOCKED_ID_RE =
   /(?:(?:[:\-_])thinking\b|(?:^|[\/\-_])(deepseek-r1|qwq|o1|o3|o4)(?:$|[\/\-_.:]))/i;
 const TOGGLEABLE_WITHOUT_NONE_ENUM_RE =
@@ -49,6 +82,58 @@ export function normalizeReasoningEffort(raw) {
   if (clean === 'off' || clean === 'disabled' || clean === 'false') return 'none';
   if (clean === 'on' || clean === 'enabled' || clean === 'true') return 'on';
   return ORDERED_REASONING_EFFORTS.includes(clean) ? clean : null;
+}
+
+/**
+ * Decode a SillyTavern preset `reasoning_effort` string (`min|low|medium|high|max`)
+ * into the actual NanoGPT wire effort (`none|minimal|low|medium|high`) that ST's NanoGPT
+ * backend maps it to.
+ */
+export function decodeSillyTavernNanoGptEffort(raw) {
+  if (typeof raw !== 'string') return null;
+  const clean = raw.trim().toLowerCase();
+  if (!clean || clean === 'auto' || clean === 'default') return null;
+  if (Object.prototype.hasOwnProperty.call(ST_TO_NANOGPT_WIRE_EFFORT, clean)) {
+    return ST_TO_NANOGPT_WIRE_EFFORT[clean];
+  }
+  return normalizeReasoningEffort(clean);
+}
+
+/**
+ * Encode a desired canonical NanoGPT wire effort (`none|minimal|low|medium|high|xhigh|max`)
+ * into the `payload.reasoning_effort` token accepted by SillyTavern's backend for `source`.
+ * For `source === 'nanogpt'`, NEVER emits `'none'`, `'minimal'`, or `'xhigh'` (which ST rejects
+ * with `Unsupported NanoGPT reasoning_effort: ...`).
+ */
+export function encodeEffortForSillyTavernSource(
+  wireEffort,
+  source = 'nanogpt',
+  { allowedEfforts = [] } = {},
+) {
+  if (!wireEffort) return { stValue: null, wireEffort: null };
+  const cleanSource = String(source || 'nanogpt').trim().toLowerCase();
+  if (cleanSource !== 'nanogpt') {
+    return { stValue: wireEffort, wireEffort };
+  }
+
+  if (Object.prototype.hasOwnProperty.call(NANOGPT_WIRE_TO_ST_EFFORT, wireEffort)) {
+    return {
+      stValue: NANOGPT_WIRE_TO_ST_EFFORT[wireEffort],
+      wireEffort,
+    };
+  }
+
+  // 'xhigh' / 'max' exceed ST's 5-tier NanoGPT map (tops out at ST 'max' -> NanoGPT 'high')
+  const allowed = Array.isArray(allowedEfforts) ? allowedEfforts : [];
+  for (const fallback of ['high', 'medium', 'low', 'minimal']) {
+    if (allowed.length === 0 || allowed.includes(fallback)) {
+      return {
+        stValue: NANOGPT_WIRE_TO_ST_EFFORT[fallback],
+        wireEffort: fallback,
+      };
+    }
+  }
+  return { stValue: null, wireEffort: null };
 }
 
 /**
@@ -237,9 +322,15 @@ export function snapPositiveEffort(desiredEffort, allowedPositives = []) {
 }
 
 /**
- * Build dropdown `<option>` descriptors for a slot's per-model reasoning selector in Arena Lineup.
+ * Build dropdown `<option>` descriptors for a slot's per-model reasoning selector in Arena Lineup
+ * and in-card Arena retry controls.
  */
-export function getSlotReasoningSelectSpec(modelMeta, fallbackModelId = '', currentValue = null) {
+export function getSlotReasoningSelectSpec(
+  modelMeta,
+  fallbackModelId = '',
+  currentValue = null,
+  { source = 'nanogpt' } = {},
+) {
   const info = classifyModelReasoning(modelMeta, fallbackModelId);
   if (!info.capable) {
     return { showSelect: false, lockedBadgeOnly: false, options: [], info };
@@ -256,15 +347,24 @@ export function getSlotReasoningSelectSpec(modelMeta, fallbackModelId = '', curr
     };
   }
 
+  const cleanSource = String(source || 'nanogpt').trim().toLowerCase();
+  const reachablePositives =
+    cleanSource === 'nanogpt'
+      ? info.positiveEfforts.filter((e) => NANOGPT_REACHABLE_POSITIVE_EFFORTS.includes(e))
+      : info.positiveEfforts;
+  const selectablePositives =
+    reachablePositives.length > 0 ? reachablePositives : info.positiveEfforts;
+
   const normalizedCur = normalizeReasoningEffort(currentValue);
   const options = [];
 
   if (info.required) {
-    const autoHint = info.lowestPositiveEffort
-      ? `🔒 Auto (${EFFORT_LABELS[info.lowestPositiveEffort] || info.lowestPositiveEffort})`
+    const lowestReachable = selectablePositives[0] || info.lowestPositiveEffort;
+    const autoHint = lowestReachable
+      ? `🔒 Auto (${EFFORT_LABELS[lowestReachable] || lowestReachable})`
       : '🔒 Auto';
     options.push({ value: '', label: autoHint });
-    for (const eff of info.positiveEfforts) {
+    for (const eff of selectablePositives) {
       options.push({
         value: eff,
         label: `🔒 ${EFFORT_LABELS[eff] || eff}`,
@@ -273,10 +373,10 @@ export function getSlotReasoningSelectSpec(modelMeta, fallbackModelId = '', curr
   } else {
     options.push({ value: '', label: '🧠 Auto' });
     options.push({ value: 'none', label: '🧠 Off' });
-    if (!info.acceptsEffortParam && info.supportsIncludeReasoning && info.positiveEfforts.length === 0) {
+    if (!info.acceptsEffortParam && info.supportsIncludeReasoning && selectablePositives.length === 0) {
       options.push({ value: 'on', label: '🧠 On' });
     } else {
-      for (const eff of info.positiveEfforts) {
+      for (const eff of selectablePositives) {
         options.push({
           value: eff,
           label: `🧠 ${EFFORT_LABELS[eff] || eff}`,
@@ -310,7 +410,9 @@ export function getSlotReasoningSelectSpec(modelMeta, fallbackModelId = '', curr
 /**
  * Sanitize and apply safe reasoning parameters onto an outbound `/api/backends/chat-completions/generate`
  * `generateData` payload so Reasoning-Required models NEVER fail with 400 when the user's preset has
- * Reasoning Off/Min, and models without `reasoning_effort` support never receive invalid enum keys.
+ * Reasoning Off/Min, and SillyTavern's NanoGPT effort shift (`min->none`, `low->minimal`, `medium->low`,
+ * `high->medium`, `max->high`) is encoded accurately without ever sending invalid strings like
+ * `'minimal'`, `'none'`, or `'xhigh'` to ST's NanoGPT backend.
  */
 export function applyModelReasoningGuard(
   generateData,
@@ -319,6 +421,7 @@ export function applyModelReasoningGuard(
     modelMeta = null,
     slotReasoningEffort = null,
     baseSettings = null,
+    source = null,
   } = {},
 ) {
   if (!generateData || typeof generateData !== 'object') {
@@ -327,6 +430,11 @@ export function applyModelReasoningGuard(
 
   const next = { ...generateData };
   const info = classifyModelReasoning(modelMeta, modelId);
+  const resolvedSource = String(
+    source || next.chat_completion_source || baseSettings?.chat_completion_source || 'nanogpt',
+  )
+    .trim()
+    .toLowerCase();
 
   if (!info.capable) {
     delete next.reasoning_effort;
@@ -336,22 +444,35 @@ export function applyModelReasoningGuard(
     return { generateData: next, appliedLabel: '', effectiveEffort: null, info };
   }
 
+  // Slot overrides from NanoArena UI are already in canonical NanoGPT wire terms.
+  // Preset/host `reasoning_effort` values come from SillyTavern's shifted NanoGPT enum!
   const explicitEffort = normalizeReasoningEffort(slotReasoningEffort);
   const presetRaw =
     next.reasoning_effort ??
     baseSettings?.reasoning_effort ??
     baseSettings?.openai_reasoning_effort ??
     null;
-  const presetEffort = normalizeReasoningEffort(
-    typeof presetRaw === 'string' ? presetRaw : null,
-  );
+  const presetEffort =
+    typeof presetRaw === 'string'
+      ? resolvedSource === 'nanogpt'
+        ? decodeSillyTavernNanoGptEffort(presetRaw)
+        : normalizeReasoningEffort(presetRaw)
+      : null;
   const showThoughtsOff = baseSettings?.show_thoughts === false;
+
+  // Reachable positive efforts for this source (on NanoGPT via ST, prefer minimal..high first)
+  const reachablePositives =
+    resolvedSource === 'nanogpt'
+      ? info.positiveEfforts.filter((e) => NANOGPT_REACHABLE_POSITIVE_EFFORTS.includes(e))
+      : info.positiveEfforts;
+  const effectivePositives =
+    reachablePositives.length > 0 ? reachablePositives : info.positiveEfforts;
+  const lowestReachablePositive = effectivePositives[0] || info.lowestPositiveEffort || 'low';
 
   // 1. Reasoning-Required models: NEVER allow 'none' or disabled thinking flags!
   if (info.required) {
-    if (next.reasoning && typeof next.reasoning === 'object' && next.reasoning.enabled === false) {
-      delete next.reasoning;
-    }
+    // Always clear stale `reasoning` object (e.g. `{ effort: 'minimal' }` or `{ enabled: false }`)
+    delete next.reasoning;
     if (next.thinking && typeof next.thinking === 'object' && next.thinking.type === 'disabled') {
       delete next.thinking;
     }
@@ -371,27 +492,41 @@ export function applyModelReasoningGuard(
 
     let targetEffort;
     if (explicitEffort && explicitEffort !== 'none' && explicitEffort !== 'on') {
-      targetEffort = snapPositiveEffort(explicitEffort, info.positiveEfforts);
+      targetEffort = snapPositiveEffort(explicitEffort, effectivePositives);
     } else if (explicitEffort === 'on') {
-      targetEffort = info.defaultEffort || info.lowestPositiveEffort || 'low';
+      targetEffort =
+        (info.defaultEffort && effectivePositives.includes(info.defaultEffort) && info.defaultEffort) ||
+        lowestReachablePositive;
     } else if (!presetEffort || presetEffort === 'none' || (presetEffort === 'minimal' && showThoughtsOff)) {
-      // User runs with Reasoning Off -> clamp to lightest valid effort so it never throws HTTP 400!
-      targetEffort = info.lowestPositiveEffort || info.defaultEffort || 'low';
+      // User runs with Reasoning Off -> clamp to lightest valid reachable effort so it never 400s!
+      targetEffort = lowestReachablePositive;
     } else if (presetEffort === 'on') {
-      targetEffort = info.defaultEffort || info.lowestPositiveEffort || 'low';
+      targetEffort =
+        (info.defaultEffort && effectivePositives.includes(info.defaultEffort) && info.defaultEffort) ||
+        lowestReachablePositive;
     } else {
-      targetEffort = snapPositiveEffort(presetEffort, info.positiveEfforts);
+      targetEffort = snapPositiveEffort(presetEffort, effectivePositives);
     }
 
-    next.reasoning_effort = targetEffort;
+    const encoded = encodeEffortForSillyTavernSource(targetEffort, resolvedSource, {
+      allowedEfforts: info.supportedEfforts,
+    });
+    if (encoded.stValue) {
+      next.reasoning_effort = encoded.stValue;
+    } else {
+      delete next.reasoning_effort;
+    }
     if (info.supportsIncludeReasoning && explicitEffort && explicitEffort !== 'none') {
       next.include_reasoning = true;
     }
 
+    const finalWireEffort = encoded.wireEffort || targetEffort;
     return {
       generateData: next,
-      appliedLabel: `🔒 ${EFFORT_LABELS[targetEffort] || targetEffort}`,
-      effectiveEffort: targetEffort,
+      appliedLabel: encoded.wireEffort
+        ? `🔒 ${EFFORT_LABELS[encoded.wireEffort] || encoded.wireEffort}`
+        : '🔒 Required',
+      effectiveEffort: finalWireEffort,
       info,
     };
   }
@@ -400,14 +535,21 @@ export function applyModelReasoningGuard(
   const effectiveChoice = explicitEffort ?? presetEffort;
 
   if (effectiveChoice === 'none') {
+    delete next.thinking;
+    delete next.reasoning;
     if (info.supportedEfforts.includes('none')) {
-      next.reasoning_effort = 'none';
+      const encodedOff = encodeEffortForSillyTavernSource('none', resolvedSource, {
+        allowedEfforts: info.supportedEfforts,
+      });
+      if (encodedOff.stValue) {
+        next.reasoning_effort = encodedOff.stValue;
+      } else {
+        delete next.reasoning_effort;
+      }
     } else {
       // e.g. base Claude / Gemini / Kimi where omitting reasoning_effort turns thinking OFF
       delete next.reasoning_effort;
     }
-    delete next.thinking;
-    delete next.reasoning;
     if (info.supportsIncludeReasoning) {
       next.include_reasoning = false;
     }
@@ -420,19 +562,31 @@ export function applyModelReasoningGuard(
   }
 
   if (effectiveChoice) {
+    delete next.reasoning;
     if (info.acceptsEffortParam) {
       const snapped =
         effectiveChoice === 'on'
-          ? info.defaultEffort || info.lowestPositiveEffort || 'medium'
-          : snapPositiveEffort(effectiveChoice, info.positiveEfforts);
-      next.reasoning_effort = snapped;
+          ? (info.defaultEffort && effectivePositives.includes(info.defaultEffort) && info.defaultEffort) ||
+            lowestReachablePositive
+          : snapPositiveEffort(effectiveChoice, effectivePositives);
+      const encoded = encodeEffortForSillyTavernSource(snapped, resolvedSource, {
+        allowedEfforts: info.supportedEfforts,
+      });
+      if (encoded.stValue) {
+        next.reasoning_effort = encoded.stValue;
+      } else {
+        delete next.reasoning_effort;
+      }
       if (info.supportsIncludeReasoning && explicitEffort) {
         next.include_reasoning = true;
       }
+      const finalWireEffort = encoded.wireEffort || snapped;
       return {
         generateData: next,
-        appliedLabel: explicitEffort ? `🧠 ${EFFORT_LABELS[snapped] || snapped}` : '',
-        effectiveEffort: snapped,
+        appliedLabel: explicitEffort
+          ? `🧠 ${EFFORT_LABELS[finalWireEffort] || finalWireEffort}`
+          : '',
+        effectiveEffort: finalWireEffort,
         info,
       };
     }

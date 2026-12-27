@@ -993,14 +993,14 @@ async function runSmokeTest() {
     assert.equal(reqByModel.get('deepseek/deepseek-v4-flash').nanogpt_payg_override, false);
     assert.equal(
       reqByModel.get('deepseek/deepseek-v4-flash').reasoning_effort,
-      'high',
-      'Per-slot reasoning dropdown should set reasoning_effort="high" on DeepSeek V4 Flash',
+      'max',
+      'Per-slot reasoning dropdown "high" should encode as ST "max" (NanoGPT wire "high") on DeepSeek V4 Flash',
     );
     assert.equal(reqByModel.get('z-ai/glm-5.3-flash-uncensored').nanogpt_payg_override, false);
     assert.equal(
       reqByModel.get('z-ai/glm-5.3-flash-uncensored').reasoning_effort,
-      'low',
-      'Reasoning-Required GLM 5.3 Flash must auto-clamp oai_settings.reasoning_effort="none" to "low"',
+      'medium',
+      'Reasoning-Required GLM 5.3 Flash must auto-clamp preset off to NanoGPT wire "low" (ST "medium")',
     );
     assert.equal(reqByModel.get('anthropic/claude-sonnet-4').nanogpt_payg_override, true);
     assert.equal(
@@ -1391,7 +1391,7 @@ async function runSmokeTest() {
     await page.click('[data-sna-component="curator-modal"] button[data-sna-modal-action="self-update"]');
     await page.waitForFunction(() => {
       const t = document.querySelector('[data-sna-component="toast"]');
-      return t && t.textContent.includes('NanoArena v2.2.3 is already on the latest commit');
+      return t && t.textContent.includes('NanoArena v2.2.4 is already on the latest commit');
     });
     assert.equal(legacyCalls.updates.length, preUpdateCalls + 1, 'Expected /api/extensions/update called once');
 

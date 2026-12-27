@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { launchParallelArenaRun } from '../../src/arena-runner.js';
+import { launchParallelArenaRun, retryArenaCandidate } from '../../src/arena-runner.js';
 import { applyPresetOutputRegexes } from '../../src/preset-assembler.js';
 import {
   applyModelReasoningGuard,
   classifyModelReasoning,
+  decodeSillyTavernNanoGptEffort,
+  encodeEffortForSillyTavernSource,
   getSlotReasoningSelectSpec,
 } from '../../src/reasoning.js';
 import { normalizeSettings } from '../../src/settings.js';
@@ -64,15 +66,18 @@ test('classifyModelReasoning distinguishes Optional Reasoning vs Reasoning Requi
       baseSettings: { reasoning_effort: 'none', show_thoughts: false },
     },
   );
+  // On NanoGPT via SillyTavern, ST 'medium' maps to NanoGPT wire 'low' (ST 'low' would send 'minimal'!)
   assert.equal(
     guardedFromNone.generateData.reasoning_effort,
-    'low',
-    'Reasoning-Required model must auto-clamp preset reasoning_effort="none" to "low" instead of 400ing',
+    'medium',
+    'Reasoning-Required model must encode NanoGPT wire "low" as ST "medium" for chat_completion_source=nanogpt',
   );
+  assert.equal(guardedFromNone.effectiveEffort, 'low');
+  assert.equal(guardedFromNone.appliedLabel, '🔒 Low');
   assert.equal('reasoning' in guardedFromNone.generateData, false);
 
   const guardedFromDemMin = applyModelReasoningGuard(
-    { model: glmFlash.id, reasoning_effort: 'minimal' },
+    { model: glmFlash.id, reasoning_effort: 'min', reasoning: { effort: 'minimal' } },
     {
       modelId: glmFlash.id,
       modelMeta: glmFlash,
@@ -80,7 +85,71 @@ test('classifyModelReasoning distinguishes Optional Reasoning vs Reasoning Requi
       baseSettings: { reasoning_effort: 'min', show_thoughts: false },
     },
   );
-  assert.equal(guardedFromDemMin.generateData.reasoning_effort, 'low');
+  assert.equal(guardedFromDemMin.generateData.reasoning_effort, 'medium');
+  assert.equal(guardedFromDemMin.effectiveEffort, 'low');
+  assert.equal('reasoning' in guardedFromDemMin.generateData, false);
+
+  // 3b. Regression 20250.png & 20251.png: google/gemini-3.8-flash ('minimal'..'high') & TEE/kimi-k3.1-pro-uncensored ('low','high','max')
+  const gemini38Flash = {
+    id: 'google/gemini-3.8-flash',
+    capabilities: { reasoning: true },
+    reasoning: { supported_efforts: ['minimal', 'low', 'medium', 'high'], toggleable: false },
+    supported_parameters: ['include_reasoning', 'reasoning', 'reasoning_effort'],
+  };
+  const g38Guarded = applyModelReasoningGuard(
+    { model: gemini38Flash.id, chat_completion_source: 'nanogpt', reasoning_effort: 'min' },
+    {
+      modelId: gemini38Flash.id,
+      modelMeta: gemini38Flash,
+      slotReasoningEffort: null,
+      baseSettings: { reasoning_effort: 'min', show_thoughts: false },
+    },
+  );
+  // ST 'low' -> NanoGPT 'minimal' (NEVER sends literal 'minimal' which ST rejects with Unsupported NanoGPT reasoning_effort!)
+  assert.equal(g38Guarded.generateData.reasoning_effort, 'low');
+  assert.equal(g38Guarded.effectiveEffort, 'minimal');
+  assert.equal(g38Guarded.appliedLabel, '🔒 Minimal');
+
+  const kimiK31 = {
+    id: 'TEE/kimi-k3.1-pro-uncensored',
+    capabilities: { reasoning: true },
+    reasoning: { supported_efforts: ['low', 'high', 'max'], toggleable: false },
+    supported_parameters: ['include_reasoning', 'reasoning', 'reasoning_effort'],
+  };
+  const kimiK31Guarded = applyModelReasoningGuard(
+    {
+      model: kimiK31.id,
+      chat_completion_source: 'nanogpt',
+      reasoning_effort: 'min',
+      reasoning: { effort: 'minimal' },
+    },
+    {
+      modelId: kimiK31.id,
+      modelMeta: kimiK31,
+      slotReasoningEffort: 'low',
+      baseSettings: { reasoning_effort: 'min', show_thoughts: false },
+    },
+  );
+  // ST 'medium' -> NanoGPT 'low' (fixes 20251.png where ST shifted 'low' down to 'minimal'!)
+  assert.equal(kimiK31Guarded.generateData.reasoning_effort, 'medium');
+  assert.equal(kimiK31Guarded.effectiveEffort, 'low');
+  assert.equal('reasoning' in kimiK31Guarded.generateData, false);
+
+  // Verify ST <-> NanoGPT helper mappings directly
+  assert.equal(decodeSillyTavernNanoGptEffort('min'), 'none');
+  assert.equal(decodeSillyTavernNanoGptEffort('low'), 'minimal');
+  assert.equal(decodeSillyTavernNanoGptEffort('medium'), 'low');
+  assert.equal(decodeSillyTavernNanoGptEffort('high'), 'medium');
+  assert.equal(decodeSillyTavernNanoGptEffort('max'), 'high');
+  assert.deepEqual(encodeEffortForSillyTavernSource('none', 'nanogpt'), { stValue: 'min', wireEffort: 'none' });
+  assert.deepEqual(encodeEffortForSillyTavernSource('minimal', 'nanogpt'), { stValue: 'low', wireEffort: 'minimal' });
+  assert.deepEqual(encodeEffortForSillyTavernSource('low', 'nanogpt'), { stValue: 'medium', wireEffort: 'low' });
+  assert.deepEqual(encodeEffortForSillyTavernSource('medium', 'nanogpt'), { stValue: 'high', wireEffort: 'medium' });
+  assert.deepEqual(encodeEffortForSillyTavernSource('high', 'nanogpt'), { stValue: 'max', wireEffort: 'high' });
+  assert.deepEqual(
+    encodeEffortForSillyTavernSource('max', 'nanogpt', { allowedEfforts: ['low', 'high', 'max'] }),
+    { stValue: 'max', wireEffort: 'high' },
+  );
 
   // 4. Base Claude (toggleable without 'none' enum): selecting Off deletes reasoning_effort rather than sending 'none'
   const claudeBase = {
@@ -323,4 +392,100 @@ test('DEUS EX MACHINA replaceString {{#if .preset_error}} macro does not false-t
   });
   assert.equal(outWithoutMacroEngine, 'Evening rain fell softly.');
   assert.ok(!outWithoutMacroEngine.includes('PRESET SETUP'));
+});
+
+test('retryArenaCandidate picks up updated reasoningEffort from settings.arenaSlots and direct card override', async () => {
+  const kimiMeta = {
+    id: 'TEE/kimi-k3.1-pro-uncensored',
+    name: 'Phala: Kimi K3.1 Pro Uncensored',
+    tier: 'payg',
+    capabilities: { reasoning: true },
+    reasoning: { supported_efforts: ['low', 'high', 'max'], toggleable: false },
+    supported_parameters: ['include_reasoning', 'reasoning', 'reasoning_effort'],
+  };
+  const catalogMap = new Map([[kimiMeta.id, kimiMeta]]);
+  const settings = normalizeSettings({
+    arenaSlots: [
+      { id: 'slot-kimi', modelId: kimiMeta.id, presetName: null, reasoningEffort: 'high' },
+    ],
+  });
+  const sentPayloads = [];
+  const mockFetch = async (_url, init) => {
+    const body = JSON.parse(init.body);
+    sentPayloads.push(body);
+    return new Response(
+      JSON.stringify({ choices: [{ message: { content: 'Recovered reply.' } }] }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    );
+  };
+  const runState = {
+    id: 'arena-retry-sync',
+    source: 'nanogpt',
+    activePresetName: '',
+    spiceMode: 'off',
+    generationType: 'normal',
+    isReroll: false,
+    baselineMessages: [{ role: 'user', content: 'Hello' }],
+    candidates: [
+      {
+        id: 'cand-kimi',
+        slotId: 'slot-kimi',
+        letter: 'A',
+        modelId: kimiMeta.id,
+        modelName: kimiMeta.name,
+        presetName: null,
+        effectivePresetName: '',
+        usesCustomPreset: false,
+        reasoningEffort: 'low',
+        effectiveReasoningEffort: 'low',
+        reasoningLabel: '🔒 Low',
+        tier: 'payg',
+        status: 'error',
+        content: '',
+        reasoning: '',
+        wordCount: 0,
+      },
+    ],
+  };
+
+  // 1. User backed out to Lineup, changed slot-kimi to 'high', came back & tapped Retry
+  await retryArenaCandidate({
+    runState,
+    candId: 'cand-kimi',
+    catalogMap,
+    settings,
+    context: {
+      chatCompletionSettings: { chat_completion_source: 'nanogpt', reasoning_effort: 'min', show_thoughts: false },
+      getRequestHeaders: () => ({ 'Content-Type': 'application/json' }),
+    },
+    openaiMod: {},
+    fetchImpl: mockFetch,
+  });
+
+  assert.equal(runState.candidates[0].status, 'done');
+  assert.equal(runState.candidates[0].reasoningEffort, 'high');
+  assert.equal(runState.candidates[0].effectiveReasoningEffort, 'high');
+  assert.equal(
+    sentPayloads[0].reasoning_effort,
+    'max',
+    'NanoGPT wire "high" must be encoded as ST "max"',
+  );
+
+  // 2. Direct in-card override to 'low' -> ST 'medium'
+  runState.candidates[0].status = 'error';
+  await retryArenaCandidate({
+    runState,
+    candId: 'cand-kimi',
+    catalogMap,
+    settings,
+    context: {
+      chatCompletionSettings: { chat_completion_source: 'nanogpt', reasoning_effort: 'min', show_thoughts: false },
+      getRequestHeaders: () => ({ 'Content-Type': 'application/json' }),
+    },
+    openaiMod: {},
+    fetchImpl: mockFetch,
+    reasoningEffortOverride: 'low',
+  });
+  assert.equal(runState.candidates[0].effectiveReasoningEffort, 'low');
+  assert.equal(sentPayloads[1].reasoning_effort, 'medium');
 });

@@ -816,6 +816,7 @@ export async function executeArenaCandidateSlot({
       modelMeta,
       slotReasoningEffort: effectiveSlotEffort,
       baseSettings: compiled.slotSettings || baseOai,
+      source: runState.source || baseOai.chat_completion_source || 'nanogpt',
     });
     payload = reasoningGuard.generateData;
     cand.effectiveReasoningEffort = reasoningGuard.effectiveEffort || null;
@@ -958,9 +959,30 @@ export async function retryArenaCandidate({
   wakeGraceMs = 10000,
   minHiddenForWakeMs = undefined,
   nowFn = Date.now,
+  reasoningEffortOverride = undefined,
 }) {
   const target = runState?.candidates?.find?.((c) => c.id === candId);
   if (!target || target.status === 'streaming') return null;
+
+  // Pick up any updated reasoning effort (or preset) the user changed either directly
+  // on the Arena card OR by backing out to Lineup before tapping Retry!
+  if (reasoningEffortOverride !== undefined) {
+    target.reasoningEffort = normalizeReasoningEffort(reasoningEffortOverride);
+  } else if (Array.isArray(settings?.arenaSlots) && settings.arenaSlots.length > 0) {
+    const byId = target.slotId
+      ? settings.arenaSlots.find((s) => s && s.id === target.slotId)
+      : null;
+    const sameModelMatches = !byId
+      ? settings.arenaSlots.filter((s) => s && s.modelId === target.modelId)
+      : [];
+    const liveSlot = byId || (sameModelMatches.length === 1 ? sameModelMatches[0] : null);
+    if (liveSlot) {
+      target.reasoningEffort = normalizeReasoningEffort(liveSlot.reasoningEffort);
+      if (liveSlot.presetName !== undefined) {
+        target.presetName = normalizePresetName(liveSlot.presetName);
+      }
+    }
+  }
 
   // Purge any prior revision/error/partial state cleanly before retrying
   target.status = 'streaming';
