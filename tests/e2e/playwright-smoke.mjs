@@ -334,6 +334,7 @@ function buildMockHostHtml() {
 
 function startMockServer() {
   const generationRequests = [];
+  const failNextModels = new Set();
   const legacyCalls = { discover: 0, deletes: [], versions: [], installs: [], updates: [] };
 
   const server = http.createServer(async (req, res) => {
@@ -570,6 +571,20 @@ function startMockServer() {
         kind: isRevise ? 'revise' : isExpand ? 'expand' : 'arena',
       });
 
+      if (failNextModels.has(body.model)) {
+        failNextModels.delete(body.model);
+        res.writeHead(503, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(
+          JSON.stringify({
+            error: {
+              message:
+                'NanoGPT endpoint failed with status 503: The requested service is temporarily unavailable. Please try again later.',
+            },
+          }),
+        );
+        return;
+      }
+
       res.writeHead(200, {
         'Content-Type': 'text/event-stream; charset=utf-8',
         'Cache-Control': 'no-cache',
@@ -686,6 +701,7 @@ function startMockServer() {
         server,
         baseUrl: `http://127.0.0.1:${addr.port}`,
         generationRequests,
+        failNextModels,
         legacyCalls,
       });
     });
@@ -701,7 +717,7 @@ async function launchBrowser() {
 }
 
 async function runSmokeTest() {
-  const { server, baseUrl, generationRequests, legacyCalls } = await startMockServer();
+  const { server, baseUrl, generationRequests, failNextModels, legacyCalls } = await startMockServer();
   const browser = await launchBrowser();
   const pageErrors = [];
   const consoleErrors = [];
@@ -723,6 +739,12 @@ async function runSmokeTest() {
         if (
           locUrl.endsWith('/api/extensions/version') &&
           msg.text().includes('status of 400')
+        ) {
+          return;
+        }
+        if (
+          locUrl.endsWith('/api/backends/chat-completions/generate') &&
+          msg.text().includes('status of 503')
         ) {
           return;
         }
@@ -1391,7 +1413,7 @@ async function runSmokeTest() {
     await page.click('[data-sna-component="curator-modal"] button[data-sna-modal-action="self-update"]');
     await page.waitForFunction(() => {
       const t = document.querySelector('[data-sna-component="toast"]');
-      return t && t.textContent.includes('NanoArena v2.2.4 is already on the latest commit');
+      return t && t.textContent.includes('NanoArena v2.2.5 is already on the latest commit');
     });
     assert.equal(legacyCalls.updates.length, preUpdateCalls + 1, 'Expected /api/extensions/update called once');
 
@@ -1664,6 +1686,77 @@ async function runSmokeTest() {
     await page.waitForSelector('[data-sna-component="arena-drawer"]', { state: 'hidden' });
     const afterDiscard = await page.evaluate(() => window.SillyTavernNanoArena.getResumableArenaSummary());
     assert.equal(afterDiscard.hasResumable, false, 'Explicit Discard must clear saved Arena snapshot');
+
+    // 12f. v2.2.5 Single-Card Model Swap & Lineup-Replacement Regen (20307.png):
+    // Configure 2-slot non-blind lineup where Slot 2 (deepseek-v4-pro-0813) fails with HTTP 503
+    await page.evaluate(() => {
+      const st = window.SillyTavernNanoArena.getState();
+      st.settings.blindMode = false;
+      st.settings.samplerSpiceMode = 'off';
+      st.settings.arenaSlots = [
+        { id: 'swap-s1', modelId: 'z-ai/glm-5.3-flash-uncensored', presetName: null },
+        { id: 'swap-s2', modelId: 'deepseek/deepseek-v4-pro-0813', presetName: null },
+      ];
+    });
+    failNextModels.add('deepseek/deepseek-v4-pro-0813');
+    await page.evaluate(() => window.SillyTavernNanoArena.launchArena(null, { skipUserSubmit: true }));
+    await page.waitForSelector('[data-sna-component="arena-drawer"]:not(.sna-hidden)');
+    await page.waitForFunction(
+      () =>
+        document.querySelectorAll('.sna-arena-card.sna-status-done').length === 1 &&
+        document.querySelectorAll('.sna-arena-card.sna-status-error').length === 1,
+    );
+
+    // Path A: Manual flow from 20307.png -> hit ✕, remove failed DS Pro, add Claude Sonnet 4, tap Resume -> auto-swaps & regens ONLY Card B!
+    await page.click('[data-sna-component="arena-drawer"] button[data-sna-arena-action="close"]');
+    await page.waitForSelector('[data-sna-component="arena-drawer"]', { state: 'hidden' });
+    await page.click('[data-sna-component="sendbar-arena-btn"]');
+    await page.waitForSelector('[data-sna-component="curator-modal"]:not(.sna-hidden)');
+    await page.fill('[data-sna-component="curator-modal"] [data-sna-role="search"]', '');
+    await page.click('[data-sna-component="curator-modal"] button[data-sna-modal-action="tab"][data-sna-tab="all"]');
+
+    // Remove failed DS Pro slot and add Claude Sonnet 4
+    await page.click('[data-sna-component="curator-modal"] button[data-sna-modal-action="arena-remove-slot"][data-sna-slot-id="swap-s2"]');
+    await page.click('[data-sna-component="curator-modal"] button[data-sna-modal-action="arena-toggle"][data-sna-model-id="anthropic/claude-sonnet-4"]');
+
+    const resumeBtnLabel = await page.textContent('[data-sna-role="resume-arena-btn"]');
+    assert.ok(
+      resumeBtnLabel.includes('Resume & Run Swapped') && resumeBtnLabel.includes('Claude Sonnet 4'),
+      `Expected Resume banner to announce pending lineup swap, got: ${resumeBtnLabel}`,
+    );
+
+    const reqCountBeforeManualSwap = generationRequests.length;
+    await page.click('[data-sna-role="resume-arena-btn"]');
+    await page.waitForSelector('[data-sna-component="arena-drawer"]:not(.sna-hidden)');
+    await page.waitForFunction(() => document.querySelectorAll('.sna-arena-card.sna-status-done').length === 2);
+    assert.equal(
+      generationRequests.length,
+      reqCountBeforeManualSwap + 1,
+      'Manual lineup swap on Resume must regenerate ONLY the 1 swapped card',
+    );
+    assert.equal(generationRequests[generationRequests.length - 1].model, 'anthropic/claude-sonnet-4');
+
+    // Path B: Direct 1-tap `⇄ Swap` button right on Card B -> Curator Swap Mode -> `⇄ Swap B & Run`!
+    const reqCountBeforeDirectSwap = generationRequests.length;
+    await page.click('.sna-arena-card.sna-arena-card-active button[data-sna-arena-action="swap-card-model"]');
+    await page.waitForSelector('[data-sna-role="swap-candidate-banner"]');
+    await page.click(
+      '[data-sna-component="curator-modal"] button[data-sna-modal-action="confirm-swap-model"][data-sna-model-id="deepseek/deepseek-v4-flash"]',
+    );
+    await page.waitForSelector('[data-sna-component="arena-drawer"]:not(.sna-hidden)');
+    await page.waitForFunction(() => {
+      const activeTitle = document.querySelector('.sna-arena-card.sna-arena-card-active .sna-card-title')?.textContent || '';
+      const allDone = document.querySelectorAll('.sna-arena-card.sna-status-done').length === 2;
+      return allDone && activeTitle.includes('DeepSeek V4 Flash');
+    });
+    assert.equal(
+      generationRequests.length,
+      reqCountBeforeDirectSwap + 1,
+      'Direct in-card ⇄ Swap must regenerate ONLY the 1 swapped card',
+    );
+    assert.equal(generationRequests[generationRequests.length - 1].model, 'deepseek/deepseek-v4-flash');
+    await page.click('button[data-sna-arena-action="discard"]');
+    await page.waitForSelector('[data-sna-component="arena-drawer"]', { state: 'hidden' });
 
     // 13. CRITICAL: Verify ZERO unauthorized custom elements were ever inserted inside #chat OR #sheld!
     const finalDomSafety = await page.evaluate(() => ({

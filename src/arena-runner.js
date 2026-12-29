@@ -28,6 +28,7 @@ import {
   normalizeSamplerSpiceMode,
   recordArenaResult,
   saveExtensionSettings,
+  updateArenaSlotModel,
 } from './settings.js';
 import {
   classifyGenerationError,
@@ -942,6 +943,292 @@ export async function executeArenaCandidateSlot({
 }
 
 /**
+ * Mutate a single Arena candidate slot in-place to use a newly swapped model (and optional
+ * slot/preset/reasoning/sampler settings), refreshing catalog tier/pricing and lineup warnings.
+ */
+export function applyModelSwapToCandidate({
+  runState,
+  cand,
+  newModelId,
+  newSlotId = undefined,
+  presetName = undefined,
+  reasoningEffort = undefined,
+  samplerProfile = undefined,
+  catalogMap = null,
+  openaiMod = null,
+  source = null,
+}) {
+  const cleanModel = typeof newModelId === 'string' ? newModelId.trim() : '';
+  if (!cand || !cleanModel) return cand;
+
+  const effectiveSource = source || runState?.source || 'nanogpt';
+  const meta = catalogMap?.get?.(cleanModel) || null;
+  const modelChanged = cand.modelId !== cleanModel;
+
+  if (newSlotId !== undefined && newSlotId) {
+    cand.slotId = newSlotId;
+  }
+  cand.modelId = cleanModel;
+  cand.modelName = meta?.name || cleanModel;
+  cand.tier = meta?.tier || (effectiveSource === 'nanogpt' ? 'unknown' : 'external');
+  cand.priceShort = meta?.priceShort || '';
+  cand.contextLabel = meta?.contextLabel || '';
+
+  if (presetName !== undefined) {
+    const requestedPreset = normalizePresetName(presetName);
+    const activePresetName = runState?.activePresetName || '';
+    const effectivePresetName = requestedPreset || activePresetName || '';
+    cand.presetName = requestedPreset;
+    cand.effectivePresetName = effectivePresetName;
+    cand.usesCustomPreset = Boolean(requestedPreset && requestedPreset !== activePresetName);
+    cand.presetObj = effectivePresetName ? getPresetObject(effectivePresetName, openaiMod) : null;
+  }
+
+  if (reasoningEffort !== undefined) {
+    cand.reasoningEffort = normalizeReasoningEffort(reasoningEffort);
+  } else if (modelChanged) {
+    cand.reasoningEffort = null;
+  }
+  cand.effectiveReasoningEffort = null;
+  cand.reasoningLabel = '';
+
+  if (samplerProfile !== undefined) {
+    const cleanProfile = normalizeSamplerProfile(samplerProfile);
+    cand.samplerProfile = cleanProfile;
+    cand.samplerProfileLabel = cleanProfile ? SAMPLER_PROFILE_META[cleanProfile]?.label || '' : '';
+  }
+  if (modelChanged) {
+    cand.samplerRegime = '';
+    cand.samplerSummary = '';
+    cand.samplerOverrides = {};
+  }
+
+  if (runState && Array.isArray(runState.candidates)) {
+    const pseudoSlots = runState.candidates.map((c) => ({
+      id: c.slotId || c.id,
+      modelId: c.modelId,
+      presetName: c.presetName ?? null,
+    }));
+    const analysis = analyzeLineupPresets(pseudoSlots, runState.activePresetName || '');
+    runState.hasMixedPresets = analysis.hasMixedPresets;
+    runState.hasCustomPreset = analysis.hasCustomOverride;
+    runState.showDisplayRegexInfo = analysis.showDisplayRegexInfo;
+    runState.companionWarnings = analysis.companionWarnings;
+    for (const c of runState.candidates) {
+      c.companionWarning = analysis.slotWarnings.get(c.slotId || c.id) || null;
+    }
+  }
+
+  return cand;
+}
+
+/**
+ * Inspect an uncommitted `runState` (or persisted snapshot) against `settings.arenaSlots`
+ * to detect failed/aborted/empty candidate cards whose lineup slot was replaced with a new model
+ * (e.g., user hit `✕`, removed a 503 model from Lineup, added a replacement model, and resumed).
+ */
+export function findPendingLineupSwaps(runOrSnapshot, settings, catalogMap = null) {
+  const cands = Array.isArray(runOrSnapshot?.candidates) ? runOrSnapshot.candidates : [];
+  const slots = Array.isArray(settings?.arenaSlots) ? settings.arenaSlots : [];
+  if (cands.length === 0 || slots.length === 0) return [];
+
+  const isReplaceable = (c) =>
+    c &&
+    c.status !== 'streaming' &&
+    (c.status === 'error' ||
+      c.status === 'aborted' ||
+      !String(c.content || '').trim());
+
+  const claimedSlotIds = new Set();
+  const matchedCandIds = new Set();
+  const directSwaps = [];
+
+  // Pass 1: exact slotId matches
+  for (const cand of cands) {
+    if (!cand?.slotId) continue;
+    const slot = slots.find((s) => s && s.id === cand.slotId);
+    if (!slot) continue;
+    claimedSlotIds.add(slot.id);
+    matchedCandIds.add(cand.id);
+    if (slot.modelId && slot.modelId !== cand.modelId && isReplaceable(cand)) {
+      const meta = catalogMap?.get?.(slot.modelId) || null;
+      directSwaps.push({
+        candId: cand.id,
+        letter: cand.letter,
+        oldModelId: cand.modelId,
+        oldModelName: cand.modelName || cand.modelId,
+        newSlot: slot,
+        newModelId: slot.modelId,
+        newModelName: meta?.name || slot.modelId,
+      });
+    }
+  }
+
+  // Pass 2: relink candidates whose slotId changed if an unclaimed slot still has the same modelId
+  for (const cand of cands) {
+    if (!cand || matchedCandIds.has(cand.id)) continue;
+    const sameModelSlot = slots.find(
+      (s) => s && !claimedSlotIds.has(s.id) && s.modelId === cand.modelId,
+    );
+    if (sameModelSlot) {
+      claimedSlotIds.add(sameModelSlot.id);
+      matchedCandIds.add(cand.id);
+    }
+  }
+
+  // Pass 3: pair orphaned replaceable (error/aborted/empty) candidates with newly added unclaimed slots
+  const unclaimedSlots = slots.filter((s) => s && s.modelId && !claimedSlotIds.has(s.id));
+  const orphanReplaceableCands = cands.filter(
+    (c) => c && !matchedCandIds.has(c.id) && isReplaceable(c),
+  );
+
+  const pairCount = Math.min(orphanReplaceableCands.length, unclaimedSlots.length);
+  for (let i = 0; i < pairCount; i++) {
+    const cand = orphanReplaceableCands[i];
+    const slot = unclaimedSlots[i];
+    const meta = catalogMap?.get?.(slot.modelId) || null;
+    directSwaps.push({
+      candId: cand.id,
+      letter: cand.letter,
+      oldModelId: cand.modelId,
+      oldModelName: cand.modelName || cand.modelId,
+      newSlot: slot,
+      newModelId: slot.modelId,
+      newModelName: meta?.name || slot.modelId,
+    });
+  }
+
+  return directSwaps;
+}
+
+/**
+ * Apply any pending lineup model replacements onto failed/aborted/empty candidates in `runState`
+ * and return the list of swapped candidate descriptors ready to regenerate.
+ */
+export function reconcileSwappedLineupSlots({
+  runState,
+  settings,
+  catalogMap = null,
+  openaiMod = null,
+}) {
+  const swaps = findPendingLineupSwaps(runState, settings, catalogMap);
+  if (swaps.length === 0) return [];
+
+  for (const swap of swaps) {
+    const cand = runState.candidates.find((c) => c.id === swap.candId);
+    if (!cand) continue;
+    applyModelSwapToCandidate({
+      runState,
+      cand,
+      newModelId: swap.newSlot.modelId,
+      newSlotId: swap.newSlot.id,
+      presetName: swap.newSlot.presetName ?? cand.presetName ?? null,
+      reasoningEffort: swap.newSlot.reasoningEffort ?? null,
+      samplerProfile: swap.newSlot.samplerProfile ?? cand.samplerProfile ?? null,
+      catalogMap,
+      openaiMod,
+      source: runState.source || 'nanogpt',
+    });
+  }
+
+  return swaps;
+}
+
+/**
+ * Swap a single Arena candidate card to `newModelId` (syncing `settings.arenaSlots` as well)
+ * and immediately regenerate ONLY that candidate slot while leaving all sibling cards untouched.
+ */
+export async function swapAndRetryArenaCandidate({
+  runState,
+  candId,
+  newModelId,
+  newSlotId = undefined,
+  presetName = undefined,
+  reasoningEffort = undefined,
+  syncLineup = true,
+  catalogMap,
+  settings,
+  context,
+  openaiMod,
+  fetchImpl = globalThis.fetch,
+  doc = globalThis.document,
+  onUpdate = null,
+  rng = Math.random,
+  chunkTimeoutMs = 75000,
+  wakeGraceMs = 10000,
+  minHiddenForWakeMs = undefined,
+  nowFn = Date.now,
+}) {
+  const target = runState?.candidates?.find?.((c) => c.id === candId);
+  const cleanModel = typeof newModelId === 'string' ? newModelId.trim() : '';
+  if (!target || !cleanModel) return null;
+
+  if (target.status === 'streaming') {
+    try {
+      target.abortController?.abort();
+    } catch {
+      // Ignore
+    }
+    target.status = 'aborted';
+  }
+
+  const oldModelId = target.modelId;
+
+  // Keep armed `settings.arenaSlots` synchronized with the card swap
+  if (syncLineup && settings && Array.isArray(settings.arenaSlots)) {
+    let slotToUpdate = target.slotId
+      ? settings.arenaSlots.find((s) => s && s.id === target.slotId)
+      : null;
+    if (!slotToUpdate) {
+      const byOldModel = settings.arenaSlots.filter((s) => s && s.modelId === oldModelId);
+      if (byOldModel.length === 1) slotToUpdate = byOldModel[0];
+    }
+    if (slotToUpdate) {
+      const upd = updateArenaSlotModel(
+        settings,
+        slotToUpdate.id,
+        cleanModel,
+        runState.activePresetName || null,
+      );
+      if (upd.updated) {
+        target.slotId = upd.slot.id;
+        saveExtensionSettings(context);
+      }
+    }
+  }
+
+  applyModelSwapToCandidate({
+    runState,
+    cand: target,
+    newModelId: cleanModel,
+    newSlotId,
+    presetName,
+    reasoningEffort: reasoningEffort !== undefined ? reasoningEffort : null,
+    catalogMap,
+    openaiMod,
+    source: runState.source || 'nanogpt',
+  });
+
+  return retryArenaCandidate({
+    runState,
+    candId,
+    catalogMap,
+    settings,
+    context,
+    openaiMod,
+    fetchImpl,
+    doc,
+    onUpdate,
+    rng,
+    chunkTimeoutMs,
+    wakeGraceMs,
+    minHiddenForWakeMs,
+    nowFn,
+    reasoningEffortOverride: target.reasoningEffort,
+  });
+}
+
+/**
  * Retry a single candidate on either a live or `localStorage`-restored Arena `runState`.
  */
 export async function retryArenaCandidate({
@@ -964,22 +1251,46 @@ export async function retryArenaCandidate({
   const target = runState?.candidates?.find?.((c) => c.id === candId);
   if (!target || target.status === 'streaming') return null;
 
-  // Pick up any updated reasoning effort (or preset) the user changed either directly
+  // Pick up any updated model, reasoning effort, or preset the user changed either directly
   // on the Arena card OR by backing out to Lineup before tapping Retry!
   if (reasoningEffortOverride !== undefined) {
     target.reasoningEffort = normalizeReasoningEffort(reasoningEffortOverride);
   } else if (Array.isArray(settings?.arenaSlots) && settings.arenaSlots.length > 0) {
-    const byId = target.slotId
+    let byId = target.slotId
       ? settings.arenaSlots.find((s) => s && s.id === target.slotId)
       : null;
+    if (!byId) {
+      // Check if user removed this failed card's slot and added a replacement model in Lineup
+      const pending = findPendingLineupSwaps(runState, settings, catalogMap).find(
+        (sw) => sw.candId === target.id,
+      );
+      if (pending?.newSlot) {
+        byId = pending.newSlot;
+      }
+    }
     const sameModelMatches = !byId
       ? settings.arenaSlots.filter((s) => s && s.modelId === target.modelId)
       : [];
     const liveSlot = byId || (sameModelMatches.length === 1 ? sameModelMatches[0] : null);
     if (liveSlot) {
-      target.reasoningEffort = normalizeReasoningEffort(liveSlot.reasoningEffort);
-      if (liveSlot.presetName !== undefined) {
-        target.presetName = normalizePresetName(liveSlot.presetName);
+      if (liveSlot.modelId && liveSlot.modelId !== target.modelId) {
+        applyModelSwapToCandidate({
+          runState,
+          cand: target,
+          newModelId: liveSlot.modelId,
+          newSlotId: liveSlot.id,
+          presetName: liveSlot.presetName ?? target.presetName ?? null,
+          reasoningEffort: liveSlot.reasoningEffort ?? null,
+          samplerProfile: liveSlot.samplerProfile ?? target.samplerProfile ?? null,
+          catalogMap,
+          openaiMod,
+          source: runState.source || 'nanogpt',
+        });
+      } else {
+        target.reasoningEffort = normalizeReasoningEffort(liveSlot.reasoningEffort);
+        if (liveSlot.presetName !== undefined) {
+          target.presetName = normalizePresetName(liveSlot.presetName);
+        }
       }
     }
   }
@@ -1265,6 +1576,26 @@ export async function launchParallelArenaRun({
     retryArenaCandidate({
       runState,
       candId,
+      catalogMap,
+      settings,
+      context,
+      openaiMod,
+      fetchImpl,
+      doc,
+      onUpdate,
+      rng,
+      chunkTimeoutMs,
+      wakeGraceMs,
+      minHiddenForWakeMs,
+      nowFn,
+    });
+
+  runState.swapCandidateModel = (candId, newModelId, opts = {}) =>
+    swapAndRetryArenaCandidate({
+      runState,
+      candId,
+      newModelId,
+      ...opts,
       catalogMap,
       settings,
       context,

@@ -549,6 +549,52 @@ export function updateArenaSlotReasoning(
   return { updated: true, slot: target };
 }
 
+export function updateArenaSlotModel(
+  settings,
+  slotId,
+  newModelId,
+  activePresetName = null,
+) {
+  const cleanModel = typeof newModelId === 'string' ? newModelId.trim() : '';
+  if (!cleanModel) return { updated: false, reason: 'invalid' };
+
+  const slots = getArenaSlots(settings, activePresetName);
+  const target = slots.find((s) => s.id === slotId);
+  if (!target) return { updated: false, reason: 'not_found' };
+  if (target.modelId === cleanModel) return { updated: true, slot: target, unchanged: true };
+
+  const allowDuplicates = normalizeSamplerSpiceMode(settings?.samplerSpiceMode) !== 'off';
+  const nextKey = makeSlotPairKey(
+    cleanModel,
+    target.presetName,
+    activePresetName,
+    target.samplerProfile,
+    null,
+  );
+  const duplicate =
+    !allowDuplicates &&
+    slots.some(
+      (s) =>
+        s.id !== slotId &&
+        makeSlotPairKey(
+          s.modelId,
+          s.presetName,
+          activePresetName,
+          s.samplerProfile,
+          s.reasoningEffort,
+        ) === nextKey,
+    );
+  if (duplicate) {
+    return { updated: false, reason: 'duplicate' };
+  }
+
+  target.modelId = cleanModel;
+  // Reset per-slot reasoning override when swapping to a different model family
+  target.reasoningEffort = null;
+  syncArenaModelsFromSlots(settings);
+  return { updated: true, slot: target };
+}
+
 export function setArenaSlots(settings, rawSlots, activePresetName = null, options = {}) {
   const allowDuplicatePairs =
     typeof options.allowDuplicatePairs === 'boolean'

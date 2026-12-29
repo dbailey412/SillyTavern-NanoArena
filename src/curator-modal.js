@@ -50,6 +50,8 @@ export function createCuratorModalController({
   onLaunchArena,
   onResumeArena = null,
   onDiscardSavedArena = null,
+  onConfirmCandidateSwap = null,
+  onCancelCandidateSwap = null,
   onSelfUpdate,
   doc = globalThis.document,
 }) {
@@ -59,6 +61,8 @@ export function createCuratorModalController({
   let searchQuery = '';
   let showHiddenInSearch = false;
   let lineupCollapsed = false;
+  let preSwapLineupCollapsed = null;
+  let swapTarget = null; // { runId, candId, letter, modelId, modelName }
 
   // Quick "🎭 Preset Arena (1 Model × N Presets)" builder state
   let presetBuilderOpen = false;
@@ -270,7 +274,18 @@ export function createCuratorModalController({
       close();
       return;
     }
+    if (action === 'cancel-swap') {
+      close();
+      return;
+    }
+    if (action === 'confirm-swap-model' && modelId && swapTarget) {
+      const target = swapTarget;
+      close({ skipSwapCancel: true });
+      onConfirmCandidateSwap?.(target, modelId);
+      return;
+    }
     if (action === 'resume-arena') {
+      close({ skipSwapCancel: true });
       onResumeArena?.();
       return;
     }
@@ -387,7 +402,7 @@ export function createCuratorModalController({
         onSettingsChanged?.();
         presetBuilderOpen = false;
         if (action === 'run-preset-builder') {
-          close();
+          close({ skipSwapCancel: true });
           onLaunchArena?.();
           return;
         }
@@ -396,7 +411,7 @@ export function createCuratorModalController({
       return;
     }
     if (action === 'arena-launch' || action === 'arena-launch-sticky') {
-      close();
+      close({ skipSwapCancel: true });
       onLaunchArena?.();
       return;
     }
@@ -1029,19 +1044,29 @@ export function createCuratorModalController({
                     data-sna-model-id="${escapeHtml(m.id)}"
                     title="${isManuallyHidden ? 'Unhide model' : 'Hide model'}"
                   >${isManuallyHidden ? '👁‍🗨' : '👁'}</button>
-                  <button
-                    type="button"
-                    class="sna-btn sna-btn-sm ${isActive ? 'sna-btn-active' : ''}"
-                    data-sna-modal-action="use"
-                    data-sna-model-id="${escapeHtml(m.id)}"
-                  >${isActive ? 'Using' : 'Use'}</button>
-                  <button
-                    type="button"
-                    class="sna-btn sna-btn-sm ${inArena ? 'sna-btn-arena-on' : ''}"
-                    data-sna-modal-action="arena-toggle"
-                    data-sna-model-id="${escapeHtml(m.id)}"
-                    ${!inArena && arenaFull ? 'disabled' : ''}
-                  >${inArena ? (slotCount > 1 ? `✓ Arena ×${slotCount}` : '✓ Arena') : '+ Arena'}</button>
+                  ${
+                    swapTarget
+                      ? `<button
+                          type="button"
+                          class="sna-btn sna-btn-sm ${m.id === swapTarget.modelId ? 'sna-btn-accent' : 'sna-btn-primary'}"
+                          data-sna-modal-action="confirm-swap-model"
+                          data-sna-model-id="${escapeHtml(m.id)}"
+                          title="Replace Candidate ${escapeHtml(swapTarget.letter)} with ${escapeHtml(m.name)} and regenerate only that card"
+                        >${m.id === swapTarget.modelId ? `🔄 Retry ${escapeHtml(swapTarget.letter)}` : `⇄ Swap ${escapeHtml(swapTarget.letter)} & Run`}</button>`
+                      : `<button
+                          type="button"
+                          class="sna-btn sna-btn-sm ${isActive ? 'sna-btn-active' : ''}"
+                          data-sna-modal-action="use"
+                          data-sna-model-id="${escapeHtml(m.id)}"
+                        >${isActive ? 'Using' : 'Use'}</button>
+                        <button
+                          type="button"
+                          class="sna-btn sna-btn-sm ${inArena ? 'sna-btn-arena-on' : ''}"
+                          data-sna-modal-action="arena-toggle"
+                          data-sna-model-id="${escapeHtml(m.id)}"
+                          ${!inArena && arenaFull ? 'disabled' : ''}
+                        >${inArena ? (slotCount > 1 ? `✓ Arena ×${slotCount}` : '✓ Arena') : '+ Arena'}</button>`
+                  }
                 </div>
               </div>
             `;
@@ -1061,6 +1086,29 @@ export function createCuratorModalController({
     const slot = backdropEl.querySelector('[data-sna-slot="resume-banner"]');
     if (!slot) return;
 
+    if (swapTarget) {
+      const masked = Boolean(swapTarget.isBlindMasked);
+      const currentLabel = masked
+        ? `Candidate ${swapTarget.letter}`
+        : `${swapTarget.letter}: ${swapTarget.modelName || swapTarget.modelId}`;
+      slot.classList.remove('sna-hidden');
+      slot.innerHTML = `
+        <div class="sna-swap-banner" data-sna-role="swap-candidate-banner">
+          <div class="sna-swap-banner-copy">
+            <strong>⇄ Replace ${escapeHtml(currentLabel)}</strong>
+            <span class="sna-muted">Tap <strong>⇄ Swap ${escapeHtml(swapTarget.letter)} &amp; Run</strong> on any model below to regenerate only Card ${escapeHtml(swapTarget.letter)}.</span>
+          </div>
+          <button
+            type="button"
+            class="sna-btn sna-btn-xs sna-btn-ghost"
+            data-sna-modal-action="cancel-swap"
+            data-sna-role="cancel-swap-btn"
+          >↩ Back to Arena</button>
+        </div>
+      `;
+      return;
+    }
+
     const info = typeof getResumableArena === 'function' ? getResumableArena() : null;
     if (!info?.hasResumable) {
       slot.classList.add('sna-hidden');
@@ -1068,16 +1116,29 @@ export function createCuratorModalController({
       return;
     }
 
-    const detail =
-      info.streamingCount > 0
-        ? `${info.readyCount} ready · ${info.streamingCount} streaming`
-        : `${info.readyCount} ready`;
+    const pendingSwaps = Array.isArray(info.pendingSwaps) ? info.pendingSwaps : [];
+    const detailParts = [`${info.readyCount} ready`];
+    if (info.streamingCount > 0) detailParts.push(`${info.streamingCount} streaming`);
+    if (pendingSwaps.length > 0) {
+      detailParts.push(
+        pendingSwaps.length === 1
+          ? `⇄ ${pendingSwaps[0].letter} → ${pendingSwaps[0].newModelName}`
+          : `${pendingSwaps.length} swapped`,
+      );
+    }
+    const detail = detailParts.join(' · ');
+    const btnText =
+      pendingSwaps.length > 0
+        ? `↩ Resume & Run Swapped (${detail})`
+        : `↩ Resume Last Arena (${detail})`;
     const sourceHint =
-      info.source === 'storage'
-        ? 'Recovered from saved snapshot'
-        : info.streamingCount > 0
-          ? 'Streams running in background'
-          : 'Uncommitted Arena results';
+      pendingSwaps.length > 0
+        ? `Will regenerate ${pendingSwaps.map((s) => `Card ${s.letter}`).join(', ')} with your updated Lineup`
+        : info.source === 'storage'
+          ? 'Recovered from saved snapshot'
+          : info.streamingCount > 0
+            ? 'Streams running in background'
+            : 'Uncommitted Arena results';
 
     slot.classList.remove('sna-hidden');
     slot.innerHTML = `
@@ -1087,7 +1148,7 @@ export function createCuratorModalController({
           class="sna-btn sna-btn-primary sna-resume-banner-btn"
           data-sna-modal-action="resume-arena"
           data-sna-role="resume-arena-btn"
-        >↩ Resume Last Arena (${escapeHtml(detail)})</button>
+        >${escapeHtml(btnText)}</button>
         <div class="sna-resume-banner-meta">
           <span class="sna-muted">${escapeHtml(sourceHint)}</span>
           <button
@@ -1124,6 +1185,11 @@ export function createCuratorModalController({
 
   function open(initialTab = null) {
     ensureModal();
+    swapTarget = null;
+    if (preSwapLineupCollapsed !== null) {
+      lineupCollapsed = preSwapLineupCollapsed;
+      preSwapLineupCollapsed = null;
+    }
     if (initialTab) activeTab = initialTab;
     isOpen = true;
     backdropEl.classList.remove('sna-hidden');
@@ -1131,17 +1197,54 @@ export function createCuratorModalController({
     renderAll();
   }
 
-  function close() {
-    isOpen = false;
+  function openForCandidateSwap(target) {
+    if (!target || !target.candId) {
+      open();
+      return;
+    }
+    ensureModal();
+    if (preSwapLineupCollapsed === null) {
+      preSwapLineupCollapsed = lineupCollapsed;
+    }
+    swapTarget = { ...target };
+    lineupCollapsed = true;
     presetBuilderOpen = false;
+    searchQuery = '';
+    const searchInput = backdropEl.querySelector('[data-sna-role="search"]');
+    if (searchInput) searchInput.value = '';
+    if (activeTab === 'leaderboard' || activeTab === 'hidden') {
+      activeTab = 'all';
+    }
+    isOpen = true;
+    backdropEl.classList.remove('sna-hidden');
+    sharedOverlayDismiss.push('curator-modal', () => close());
+    renderAll();
+    const scrollEl = backdropEl.querySelector('[data-sna-role="modal-scroll"]');
+    if (scrollEl) scrollEl.scrollTop = 0;
+  }
+
+  function close({ skipSwapCancel = false } = {}) {
+    const cancelledSwap = !skipSwapCancel ? swapTarget : null;
+    isOpen = false;
+    swapTarget = null;
+    presetBuilderOpen = false;
+    if (preSwapLineupCollapsed !== null) {
+      lineupCollapsed = preSwapLineupCollapsed;
+      preSwapLineupCollapsed = null;
+    }
     sharedOverlayDismiss.remove('curator-modal');
     backdropEl?.classList.add('sna-hidden');
+    if (cancelledSwap) {
+      onCancelCandidateSwap?.(cancelledSwap);
+    }
   }
 
   return {
     open,
+    openForCandidateSwap,
     close,
     render: renderAll,
     isOpen: () => isOpen,
+    getSwapTarget: () => swapTarget,
   };
 }

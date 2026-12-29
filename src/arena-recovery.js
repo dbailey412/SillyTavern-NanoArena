@@ -137,7 +137,7 @@ export function countResumableCandidates(runOrSnapshot, { isPersisted = false } 
  */
 export function rehydrateArenaRunSnapshot(
   snapshot,
-  { openaiMod = null, retryCandidateImpl = null } = {},
+  { openaiMod = null, retryCandidateImpl = null, swapCandidateModelImpl = null } = {},
 ) {
   if (!snapshot || !Array.isArray(snapshot.candidates) || snapshot.candidates.length === 0) {
     return null;
@@ -217,6 +217,10 @@ export function rehydrateArenaRunSnapshot(
 
   if (typeof retryCandidateImpl === 'function') {
     runState.retryCandidate = (candId) => retryCandidateImpl(runState, candId);
+  }
+  if (typeof swapCandidateModelImpl === 'function') {
+    runState.swapCandidateModel = (candId, newModelId, opts) =>
+      swapCandidateModelImpl(runState, candId, newModelId, opts);
   }
 
   return runState;

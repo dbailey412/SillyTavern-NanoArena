@@ -1,7 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { launchParallelArenaRun, retryArenaCandidate } from '../../src/arena-runner.js';
+import {
+  findPendingLineupSwaps,
+  launchParallelArenaRun,
+  reconcileSwappedLineupSlots,
+  retryArenaCandidate,
+  swapAndRetryArenaCandidate,
+} from '../../src/arena-runner.js';
 import { applyPresetOutputRegexes } from '../../src/preset-assembler.js';
 import {
   applyModelReasoningGuard,
@@ -488,4 +494,136 @@ test('retryArenaCandidate picks up updated reasoningEffort from settings.arenaSl
   });
   assert.equal(runState.candidates[0].effectiveReasoningEffort, 'low');
   assert.equal(sentPayloads[1].reasoning_effort, 'medium');
+});
+
+test('v2.2.5 single-card model swap & lineup-replacement reconciliation regenerate only the failed slot (20307.png)', async () => {
+  const catalogMap = new Map([
+    [
+      'z-ai/glm-5.3-flash-uncensored',
+      { id: 'z-ai/glm-5.3-flash-uncensored', name: 'GLM 5.3 Flash', tier: 'sub' },
+    ],
+    [
+      'deepseek/deepseek-v4-pro-0813',
+      { id: 'deepseek/deepseek-v4-pro-0813', name: 'DeepSeek V4 Pro 0813', tier: 'sub' },
+    ],
+    [
+      'deepseek/deepseek-v4-flash',
+      { id: 'deepseek/deepseek-v4-flash', name: 'DeepSeek V4 Flash', tier: 'sub' },
+    ],
+    [
+      'anthropic/claude-sonnet-4',
+      { id: 'anthropic/claude-sonnet-4', name: 'Claude Sonnet 4', tier: 'payg', priceShort: '$3/$15' },
+    ],
+  ]);
+
+  const settings = normalizeSettings({
+    arenaSlots: [
+      { id: 's-glm', modelId: 'z-ai/glm-5.3-flash-uncensored', presetName: null },
+      { id: 's-dspro', modelId: 'deepseek/deepseek-v4-pro-0813', presetName: null },
+    ],
+  });
+
+  const calledModels = [];
+  const mockFetch = async (_url, init) => {
+    const body = JSON.parse(init.body);
+    calledModels.push({ model: body.model, payg: body.nanogpt_payg_override });
+    return new Response(
+      JSON.stringify({ choices: [{ message: { content: `Fresh reply from ${body.model}` } }] }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    );
+  };
+
+  const runState = {
+    id: 'arena-swap-20307',
+    source: 'nanogpt',
+    activePresetName: '',
+    spiceMode: 'off',
+    generationType: 'normal',
+    isReroll: false,
+    baselineMessages: [{ role: 'user', content: 'Test prompt' }],
+    candidates: [
+      {
+        id: 'cand-a',
+        slotId: 's-glm',
+        letter: 'A',
+        modelId: 'z-ai/glm-5.3-flash-uncensored',
+        modelName: 'GLM 5.3 Flash',
+        tier: 'sub',
+        status: 'done',
+        content: 'Existing GLM reply stays intact.',
+        reasoning: '',
+        wordCount: 5,
+      },
+      {
+        id: 'cand-b',
+        slotId: 's-dspro',
+        letter: 'B',
+        modelId: 'deepseek/deepseek-v4-pro-0813',
+        modelName: 'DeepSeek V4 Pro 0813',
+        tier: 'sub',
+        status: 'error',
+        error: { title: 'Generation Error', message: 'NanoGPT endpoint failed with status 503' },
+        content: '',
+        reasoning: '',
+        wordCount: 0,
+      },
+    ],
+  };
+
+  // 1. Manual flow from 20307.png: user removes s-dspro and adds a brand-new slot s-new in Lineup
+  settings.arenaSlots = [
+    { id: 's-glm', modelId: 'z-ai/glm-5.3-flash-uncensored', presetName: null },
+    { id: 's-new', modelId: 'deepseek/deepseek-v4-flash', presetName: null },
+  ];
+
+  const pending = findPendingLineupSwaps(runState, settings, catalogMap);
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0].candId, 'cand-b');
+  assert.equal(pending[0].newModelId, 'deepseek/deepseek-v4-flash');
+
+  const applied = reconcileSwappedLineupSlots({ runState, settings, catalogMap });
+  assert.equal(applied.length, 1);
+  assert.equal(runState.candidates[1].modelId, 'deepseek/deepseek-v4-flash');
+  assert.equal(runState.candidates[1].modelName, 'DeepSeek V4 Flash');
+  assert.equal(runState.candidates[1].slotId, 's-new');
+
+  await retryArenaCandidate({
+    runState,
+    candId: 'cand-b',
+    catalogMap,
+    settings,
+    context: {
+      chatCompletionSettings: { chat_completion_source: 'nanogpt' },
+      getRequestHeaders: () => ({ 'Content-Type': 'application/json' }),
+    },
+    openaiMod: {},
+    fetchImpl: mockFetch,
+  });
+
+  assert.equal(calledModels.length, 1, 'Only the swapped card should be regenerated');
+  assert.equal(calledModels[0].model, 'deepseek/deepseek-v4-flash');
+  assert.equal(runState.candidates[0].content, 'Existing GLM reply stays intact.');
+  assert.equal(runState.candidates[1].status, 'done');
+  assert.equal(runState.candidates[1].content, 'Fresh reply from deepseek/deepseek-v4-flash');
+
+  // 2. Direct in-card ⇄ Swap to a PAYG model updates both candidate + settings.arenaSlots and runs only that card
+  await swapAndRetryArenaCandidate({
+    runState,
+    candId: 'cand-b',
+    newModelId: 'anthropic/claude-sonnet-4',
+    catalogMap,
+    settings,
+    context: {
+      chatCompletionSettings: { chat_completion_source: 'nanogpt' },
+      getRequestHeaders: () => ({ 'Content-Type': 'application/json' }),
+    },
+    openaiMod: {},
+    fetchImpl: mockFetch,
+  });
+
+  assert.equal(calledModels.length, 2);
+  assert.equal(calledModels[1].model, 'anthropic/claude-sonnet-4');
+  assert.equal(calledModels[1].payg, true, 'Swapping to PAYG model must update nanogpt_payg_override');
+  assert.equal(runState.candidates[1].modelName, 'Claude Sonnet 4');
+  assert.equal(settings.arenaSlots[1].modelId, 'anthropic/claude-sonnet-4');
 });

@@ -6,8 +6,11 @@ import {
 } from './src/arena-recovery.js';
 import {
   commitArenaWinner,
+  findPendingLineupSwaps,
   launchParallelArenaRun,
+  reconcileSwappedLineupSlots,
   retryArenaCandidate,
+  swapAndRetryArenaCandidate,
 } from './src/arena-runner.js';
 import { fetchNanoGptCatalog } from './src/catalog.js';
 import { createCuratorModalController } from './src/curator-modal.js';
@@ -71,7 +74,22 @@ function getCurrentChatId() {
 }
 
 function getResumableArenaSummary() {
-  return arenaRecovery.getSummary(getCurrentChatId(), state.activeArenaRun);
+  const chatId = getCurrentChatId();
+  const base = arenaRecovery.getSummary(chatId, state.activeArenaRun);
+  if (!base?.hasResumable) return base;
+
+  const chatKey = resolveRecoveryChatKey(chatId);
+  const runOrSnap =
+    state.activeArenaRun && resolveRecoveryChatKey(state.activeArenaRun.chatId) === chatKey
+      ? state.activeArenaRun
+      : arenaRecovery.load(chatId);
+  const pendingSwaps = runOrSnap
+    ? findPendingLineupSwaps(runOrSnap, state.settings, state.catalogMap)
+    : [];
+  return {
+    ...base,
+    pendingSwaps,
+  };
 }
 
 function persistRunSnapshot(runState, { immediate = false } = {}) {
@@ -109,7 +127,27 @@ function discardArenaRun({ chatId = getCurrentChatId(), quiet = false } = {}) {
   }
 }
 
-function resumeLastArena() {
+function applyAndRunPendingLineupSwaps(runState) {
+  const swaps = reconcileSwappedLineupSlots({
+    runState,
+    settings: state.settings,
+    catalogMap: state.catalogMap,
+    openaiMod: state.openaiMod,
+  });
+  if (swaps.length > 0) {
+    const firstIdx = runState.candidates.findIndex((c) => c.id === swaps[0].candId);
+    if (firstIdx >= 0) {
+      runState.activeCardIndex = firstIdx;
+    }
+    persistRunSnapshot(runState, { immediate: true });
+    for (const sw of swaps) {
+      void runState.retryCandidate?.(sw.candId);
+    }
+  }
+  return swaps;
+}
+
+function resumeLastArena({ focusCardIndex = null, skipAutoSwap = false } = {}) {
   const chatId = getCurrentChatId();
   const chatKey = resolveRecoveryChatKey(chatId);
 
@@ -118,8 +156,23 @@ function resumeLastArena() {
     state.activeArenaRun &&
     resolveRecoveryChatKey(state.activeArenaRun.chatId) === chatKey
   ) {
-    modalCtrl?.close();
-    drawerCtrl?.resumeRun(state.activeArenaRun);
+    const swaps = skipAutoSwap ? [] : applyAndRunPendingLineupSwaps(state.activeArenaRun);
+    modalCtrl?.close({ skipSwapCancel: true });
+    drawerCtrl?.resumeRun(state.activeArenaRun, {
+      focusCardIndex:
+        focusCardIndex !== null
+          ? focusCardIndex
+          : swaps.length > 0
+            ? state.activeArenaRun.activeCardIndex
+            : null,
+    });
+    if (swaps.length > 0) {
+      drawerCtrl?.showToast(
+        swaps.length === 1
+          ? `⇄ Swapped Card ${swaps[0].letter} to ${swaps[0].newModelName} — regenerating…`
+          : `⇄ Swapped ${swaps.length} failed cards to your updated Lineup — regenerating…`,
+      );
+    }
     return state.activeArenaRun;
   }
 
@@ -147,16 +200,46 @@ function resumeLastArena() {
         },
       });
     },
+    swapCandidateModelImpl(runState, candId, newModelId, opts = {}) {
+      return swapAndRetryArenaCandidate({
+        runState,
+        candId,
+        newModelId,
+        ...opts,
+        catalogMap: state.catalogMap,
+        settings: state.settings,
+        context: state.context,
+        openaiMod: state.openaiMod,
+        doc: globalThis.document,
+        onUpdate(updated, updOpts) {
+          persistRunSnapshot(updated, { immediate: Boolean(updOpts?.immediate) });
+          drawerCtrl?.updateRun(updated, updOpts);
+        },
+      });
+    },
   });
 
   if (!restored) return null;
 
   state.activeArenaRun = restored;
+  const swaps = skipAutoSwap ? [] : applyAndRunPendingLineupSwaps(restored);
   persistRunSnapshot(restored, { immediate: true });
-  modalCtrl?.close();
+  modalCtrl?.close({ skipSwapCancel: true });
   drawerCtrl?.openRun(restored, {
-    initialCardIndex: Number.isInteger(restored.activeCardIndex) ? restored.activeCardIndex : 0,
+    initialCardIndex:
+      focusCardIndex !== null
+        ? focusCardIndex
+        : Number.isInteger(restored.activeCardIndex)
+          ? restored.activeCardIndex
+          : 0,
   });
+  if (swaps.length > 0) {
+    drawerCtrl?.showToast(
+      swaps.length === 1
+        ? `⇄ Swapped Card ${swaps[0].letter} to ${swaps[0].newModelName} — regenerating…`
+        : `⇄ Swapped ${swaps.length} failed cards to your updated Lineup — regenerating…`,
+    );
+  }
   settingsUiCtrl?.render();
   return restored;
 }
@@ -604,6 +687,47 @@ export async function initNanoArena() {
     onDiscardSavedArena() {
       discardArenaRun();
     },
+    onConfirmCandidateSwap(target, newModelId) {
+      const run = resumeLastArena({
+        focusCardIndex: Number.isInteger(target?.cardIndex) ? target.cardIndex : null,
+        skipAutoSwap: true,
+      });
+      if (!run || !target?.candId) return;
+      const candIdx = run.candidates.findIndex((c) => c.id === target.candId);
+      if (candIdx >= 0) {
+        run.activeCardIndex = candIdx;
+        drawerCtrl?.resumeRun(run, { focusCardIndex: candIdx });
+      }
+      if (typeof run.swapCandidateModel === 'function') {
+        void run.swapCandidateModel(target.candId, newModelId);
+      } else {
+        void swapAndRetryArenaCandidate({
+          runState: run,
+          candId: target.candId,
+          newModelId,
+          catalogMap: state.catalogMap,
+          settings: state.settings,
+          context: state.context,
+          openaiMod: state.openaiMod,
+          doc: globalThis.document,
+          onUpdate(updated, opts) {
+            persistRunSnapshot(updated, { immediate: Boolean(opts?.immediate) });
+            drawerCtrl?.updateRun(updated, opts);
+          },
+        });
+      }
+      syncSelectAndGuard({ rebuildSelect: false, runGuard: false });
+      const meta = state.catalogMap.get(newModelId);
+      drawerCtrl?.showToast(
+        `⇄ Card ${target.letter}: regenerating with ${meta?.name || newModelId}…`,
+      );
+    },
+    onCancelCandidateSwap(target) {
+      resumeLastArena({
+        focusCardIndex: Number.isInteger(target?.cardIndex) ? target.cardIndex : null,
+        skipAutoSwap: true,
+      });
+    },
     onSelfUpdate() {
       return handleSelfUpdate();
     },
@@ -662,6 +786,20 @@ export async function initNanoArena() {
     },
     onOpenCurator() {
       modalCtrl?.open();
+    },
+    onRequestSwapCandidate(runState, cand) {
+      const cardIndex = Array.isArray(runState?.candidates)
+        ? runState.candidates.findIndex((c) => c.id === cand?.id)
+        : -1;
+      modalCtrl?.openForCandidateSwap({
+        runId: runState?.id || '',
+        candId: cand?.id || '',
+        cardIndex: cardIndex >= 0 ? cardIndex : 0,
+        letter: cand?.letter || '?',
+        modelId: cand?.modelId || '',
+        modelName: cand?.modelName || cand?.modelId || '',
+        isBlindMasked: Boolean(runState?.wasBlind && !runState?.revealed),
+      });
     },
   });
 

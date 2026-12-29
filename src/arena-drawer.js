@@ -1070,6 +1070,7 @@ export function createArenaDrawerController({
   onPickWinner,
   onCommitStitched,
   onOpenCurator,
+  onRequestSwapCandidate = null,
   onPersistRun = null,
   onMinimizeRun = null,
   onDiscardRun = null,
@@ -1528,6 +1529,25 @@ export function createArenaDrawerController({
       }
       return;
     }
+    if (action === 'swap-card-model') {
+      const candId = btn.dataset.snaCandId;
+      const rst = getCandReviseState(candId);
+      if (rst.streaming) return;
+      const cand = currentRun?.candidates?.find?.((c) => c.id === candId);
+      if (!cand) return;
+      const idx = currentRun.candidates.indexOf(cand);
+      if (idx >= 0) {
+        activeCardIndex = idx;
+        currentRun.activeCardIndex = idx;
+      }
+      minimize({ showNotice: false });
+      if (typeof onRequestSwapCandidate === 'function') {
+        onRequestSwapCandidate(currentRun, cand);
+      } else {
+        onOpenCurator?.();
+      }
+      return;
+    }
     if (action === 'reveal') {
       currentRun.revealed = true;
       onPersistRun?.(currentRun, { immediate: true });
@@ -1982,6 +2002,8 @@ export function createArenaDrawerController({
     const headerSig = [
       isBlindMasked ? 1 : 0,
       cand.status === 'streaming' ? 1 : 0,
+      cand.modelId,
+      cand.modelName,
       cand.tier,
       cand.priceShort,
       cand.effectivePresetName,
@@ -2070,14 +2092,34 @@ export function createArenaDrawerController({
     }
 
     // 4. Error vs Content (dirty-checked so already-finished sibling cards do ZERO work!)
+    const canRetry = typeof currentRun?.retryCandidate === 'function';
+    const canSwap =
+      typeof onRequestSwapCandidate === 'function' ||
+      typeof currentRun?.swapCandidateModel === 'function';
     if (isErrorOrAbort) {
-      const errSig = `${cand.status}|${cand.error?.title || ''}|${cand.error?.message || ''}|${cand.error?.hint || ''}`;
+      const errSig = `${cand.status}|${cand.error?.title || ''}|${cand.error?.message || ''}|${cand.error?.hint || ''}|${canRetry ? 1 : 0}|${canSwap ? 1 : 0}`;
       if (errSig !== cache.errorSig) {
         cache.errorSig = errSig;
         ref.errorEl.innerHTML = `
           <strong>${escapeHtml(cand.error?.title || 'Error')}</strong>
           <p>${escapeHtml(cand.error?.message || 'Generation failed.')}</p>
           ${cand.error?.hint ? `<p class="sna-card-hint">💡 ${escapeHtml(cand.error.hint)}</p>` : ''}
+          ${
+            canSwap || canRetry
+              ? `<div class="sna-error-actions">
+                  ${
+                    canSwap
+                      ? `<button type="button" class="sna-btn sna-btn-sm sna-btn-primary" data-sna-arena-action="swap-card-model" data-sna-cand-id="${escapeHtml(cand.id)}">⇄ Swap Model &amp; Retry</button>`
+                      : ''
+                  }
+                  ${
+                    canRetry
+                      ? `<button type="button" class="sna-btn sna-btn-sm sna-btn-ghost" data-sna-arena-action="retry-card" data-sna-cand-id="${escapeHtml(cand.id)}">🔄 Retry Same</button>`
+                      : ''
+                  }
+                </div>`
+              : ''
+          }
         `;
       }
       ref.errorEl.classList.remove('sna-hidden');
@@ -2087,6 +2129,10 @@ export function createArenaDrawerController({
         ref.wcEl.textContent = `${cand.wordCount}w`;
       }
     } else {
+      if (cache.errorSig) {
+        cache.errorSig = '';
+        ref.errorEl.innerHTML = '';
+      }
       ref.errorEl.classList.add('sna-hidden');
       ref.contentEl.classList.remove('sna-hidden');
 
@@ -2188,7 +2234,6 @@ export function createArenaDrawerController({
         cand.samplerOverrides &&
         Object.keys(cand.samplerOverrides).length > 0,
     );
-    const canRetry = typeof currentRun?.retryCandidate === 'function';
     const footerSig = [
       cand.status,
       hasStreamedText ? 1 : 0,
@@ -2196,6 +2241,7 @@ export function createArenaDrawerController({
       rst.open ? 1 : 0,
       rst.streaming ? 1 : 0,
       canRetry ? 1 : 0,
+      canSwap ? 1 : 0,
       cand.partial ? 1 : 0,
       hasSamplers ? 1 : 0,
       hasOriginal ? 1 : 0,
@@ -2214,6 +2260,11 @@ export function createArenaDrawerController({
             ${
               canRetry
                 ? `<button type="button" class="sna-btn sna-btn-sm ${cand.partial || cand.status === 'error' || cand.status === 'aborted' ? 'sna-btn-accent' : 'sna-btn-ghost'}" data-sna-arena-action="retry-card" data-sna-cand-id="${escapeHtml(cand.id)}" ${rst.streaming ? 'disabled' : ''} title="Re-run just this candidate slot">🔄 Retry</button>`
+                : ''
+            }
+            ${
+              canSwap
+                ? `<button type="button" class="sna-btn sna-btn-sm ${cand.status === 'error' || cand.status === 'aborted' ? 'sna-btn-accent' : 'sna-btn-ghost'}" data-sna-arena-action="swap-card-model" data-sna-cand-id="${escapeHtml(cand.id)}" ${rst.streaming ? 'disabled' : ''} title="Swap just this slot to a different model and regenerate">⇄ Swap</button>`
                 : ''
             }
             ${
@@ -2331,11 +2382,24 @@ export function createArenaDrawerController({
     startTicker();
   }
 
-  function resumeRun(runState) {
+  function resumeRun(runState, { focusCardIndex = null } = {}) {
     ensureDrawer();
+    const desiredIdx = Number.isInteger(focusCardIndex)
+      ? focusCardIndex
+      : Number.isInteger(runState?.activeCardIndex)
+        ? runState.activeCardIndex
+        : null;
     if (!currentRun || currentRun.id !== runState.id) {
-      openRun(runState, { initialCardIndex: runState?.activeCardIndex || 0 });
+      openRun(runState, { initialCardIndex: desiredIdx ?? 0 });
       return;
+    }
+    if (desiredIdx !== null) {
+      activeCardIndex = Math.min(
+        Math.max(0, desiredIdx),
+        Math.max(0, (runState?.candidates?.length || 1) - 1),
+      );
+      currentRun.activeCardIndex = activeCardIndex;
+      stitchModeActive = false;
     }
     drawerEl.classList.remove('sna-hidden');
     sharedOverlayDismiss.push('arena-drawer', () => minimize({ showNotice: true }));
