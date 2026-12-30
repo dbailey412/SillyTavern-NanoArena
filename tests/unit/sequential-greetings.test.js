@@ -3,6 +3,7 @@ import test from 'node:test';
 
 import {
   appendSequentialGreetingToChat,
+  ensureActiveCharacterHydrated,
   inspectChatGreetingProgress,
   undoLastInsertedGreeting,
 } from '../../src/sequential-greetings.js';
@@ -177,4 +178,116 @@ test('appendSequentialGreetingToChat preserves prior chat memory, inserts transi
   assert.equal(undone.removedCount, 2);
   assert.equal(ctx.chat.length, 3);
   assert.equal(reloadCount, 1);
+});
+
+test('v2.3.1: refreshes stale boot SillyTavern.getContext() snapshot and unshallows lazy character cards', async () => {
+  const prevST = globalThis.SillyTavern;
+  try {
+    // Simulate TauriTavern / SillyTavern 1.19.1 `st-context.js` behavior:
+    // 1. At boot (`APP_READY`), `this_chid` is `undefined`, so cached boot snapshot has `characterId: undefined`.
+    let liveThisChid = undefined;
+    let unshallowCalls = 0;
+    const liveCharacters = [
+      {
+        name: 'Seraphina',
+        avatar: 'Seraphina#1.png',
+        shallow: true,
+        first_mes: 'Scene 1: Arrival at the Citadel.',
+        data: {},
+      },
+    ];
+    const liveChat = [
+      { name: 'Seraphina', is_user: false, is_system: false, mes: 'Scene 1: Arrival at the Citadel.' },
+    ];
+
+    globalThis.SillyTavern = {
+      getContext() {
+        return {
+          characterId: liveThisChid,
+          groupId: null,
+          chatId: liveThisChid !== undefined ? 'Seraphina - 2026-12-30' : undefined,
+          name1: 'Dan',
+          name2: liveThisChid !== undefined ? liveCharacters[liveThisChid]?.name : '',
+          characters: liveCharacters,
+          chat: liveChat,
+          async unshallowCharacter(chid) {
+            unshallowCalls += 1;
+            liveCharacters[chid].shallow = false;
+            liveCharacters[chid].data = {
+              alternate_greetings: [
+                'Scene 2: Midnight in the Archive.',
+                'Scene 3: Dawn on the Ramparts.',
+              ],
+            };
+          },
+        };
+      },
+    };
+
+    // Capture the stale boot-time snapshot when no character was open
+    const staleBootSnapshot = globalThis.SillyTavern.getContext();
+    assert.equal(staleBootSnapshot.characterId, undefined);
+
+    // User opens Seraphina (`this_chid = 0`), initially still shallow (`alternate_greetings` absent)
+    liveThisChid = 0;
+    assert.equal(inspectChatGreetingProgress(staleBootSnapshot).hasMultipleGreetings, false);
+
+    // Hydrate using even the stale boot snapshot -> resolves live context & calls unshallowCharacter(0)
+    const hydrated = await ensureActiveCharacterHydrated(staleBootSnapshot);
+    assert.equal(hydrated, true);
+    assert.equal(unshallowCalls, 1);
+
+    // Now inspectChatGreetingProgress(staleBootSnapshot) sees all 3 scenes immediately!
+    const prog = inspectChatGreetingProgress(staleBootSnapshot);
+    assert.equal(prog.hasMultipleGreetings, true);
+    assert.equal(prog.totalCount, 3);
+    assert.equal(prog.playedCount, 1);
+    assert.equal(prog.nextGreeting.sceneNumber, 2);
+
+    // Also verify `/api/characters/get` fallback preserves `#` in `avatar_url` verbatim when `unshallowCharacter` is unavailable
+    let fetchedAvatarUrl = null;
+    liveCharacters.push({
+      name: 'Alice',
+      avatar: 'Alice#2.png',
+      shallow: true,
+      first_mes: 'Alice Scene 1.',
+      data: {},
+    });
+    liveThisChid = 1;
+    globalThis.SillyTavern.getContext = () => ({
+      characterId: liveThisChid,
+      groupId: null,
+      chatId: 'Alice - chat',
+      name1: 'Dan',
+      name2: 'Alice',
+      characters: liveCharacters,
+      chat: [{ name: 'Alice', is_user: false, is_system: false, mes: 'Alice Scene 1.' }],
+    });
+
+    const hydratedViaFetch = await ensureActiveCharacterHydrated(staleBootSnapshot, {
+      async fetchImpl(url, init) {
+        assert.equal(url, '/api/characters/get');
+        const parsed = JSON.parse(init.body);
+        fetchedAvatarUrl = parsed.avatar_url;
+        return {
+          ok: true,
+          async json() {
+            return {
+              first_mes: 'Alice Scene 1.',
+              data: { alternate_greetings: ['Alice Scene 2.'] },
+            };
+          },
+        };
+      },
+    });
+    assert.equal(hydratedViaFetch, true);
+    assert.equal(fetchedAvatarUrl, 'Alice#2.png');
+    assert.equal(inspectChatGreetingProgress(staleBootSnapshot).totalCount, 2);
+  } finally {
+    if (prevST === undefined) {
+      delete globalThis.SillyTavern;
+    } else {
+      globalThis.SillyTavern = prevST;
+    }
+  }
 });

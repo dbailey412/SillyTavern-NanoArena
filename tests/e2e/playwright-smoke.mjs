@@ -1413,7 +1413,7 @@ async function runSmokeTest() {
     await page.click('[data-sna-component="curator-modal"] button[data-sna-modal-action="self-update"]');
     await page.waitForFunction(() => {
       const t = document.querySelector('[data-sna-component="toast"]');
-      return t && t.textContent.includes('NanoArena v2.3.0 is already on the latest commit');
+      return t && t.textContent.includes('NanoArena v2.3.1 is already on the latest commit');
     });
     assert.equal(legacyCalls.updates.length, preUpdateCalls + 1, 'Expected /api/extensions/update called once');
 
@@ -1758,33 +1758,83 @@ async function runSmokeTest() {
     await page.click('button[data-sna-arena-action="discard"]');
     await page.waitForSelector('[data-sna-component="arena-drawer"]', { state: 'hidden' });
 
-    // 12g. v2.3.0 Sequential Alternate Greetings w/ Continuous Ongoing Memory:
+    // 12g. v2.3.1 Sequential Alternate Greetings w/ Continuous Ongoing Memory + TauriTavern `st-context.js` Fresh Snapshot & Shallow Hydration:
     // Verify 0 clutter when character has no alternate_greetings
     const preGreetPillCount = await page.locator('[data-sna-role="steer-greetings-pill"]').count();
     assert.equal(preGreetPillCount, 0, 'Steering Bar must hide 📖 pill on single-greeting cards');
 
-    // Attach a 3-scene character card with alternate_greetings and re-render Steering Bar
-    const preSceneChatLen = await page.evaluate(() => {
-      const ctx = window.SillyTavern.getContext();
-      ctx.characterId = 0;
-      ctx.characters = [
+    // Simulate TauriTavern v2.5.1 `/scripts/st-context.js`:
+    // - `SillyTavern.getContext()` returns a NEW object literal on every call (so NanoArena's boot-time `state.context` had `characterId: undefined`).
+    // - Opening a character sets `this_chid = 0` on a `shallow: true` stub (`alternate_greetings` absent until `unshallowCharacter(0)` resolves) and fires `CHAT_CHANGED`.
+    const preSceneChatLen = await page.evaluate(async () => {
+      const baseCtx = window.SillyTavern.getContext();
+      // Leave `baseCtx.characterId = undefined` on the old boot object to prove NanoArena never relies on a stale boot snapshot!
+      baseCtx.characterId = undefined;
+
+      let liveThisChid = 0;
+      window.__unshallowCalls = 0;
+      const liveCharacters = [
         {
           name: 'Megumin',
+          avatar: 'Megumin#1.png',
+          shallow: true,
           first_mes: 'Welcome, traveler!',
-          data: {
+          data: {},
+        },
+      ];
+
+      window.SillyTavern.getContext = () => ({
+        ...baseCtx,
+        characterId: liveThisChid,
+        groupId: null,
+        name2: liveCharacters[liveThisChid]?.name || 'Assistant',
+        characters: liveCharacters,
+        async unshallowCharacter(chid) {
+          window.__unshallowCalls += 1;
+          await new Promise((r) => setTimeout(r, 15));
+          liveCharacters[chid].shallow = false;
+          liveCharacters[chid].data = {
             alternate_greetings: [
               '**Scene 2: Crimson Guild Hall**\n\n"Morning {{user}}! Ready for our second quest together?" {{char}} grins.',
               '**Scene 3: Castle Courtyard**\n\n"Final test of Explosion magic, {{user}}!"',
             ],
-          },
+          };
         },
-      ];
-      window.SillyTavernNanoArena.syncSelectAndGuard({ rebuildSelect: false, runGuard: false });
-      return ctx.chat.length;
+      });
+
+      await baseCtx.eventSource.emit(baseCtx.eventTypes.CHAT_CHANGED, baseCtx.chatId);
+      return baseCtx.chat.length;
     });
 
     await page.waitForSelector('[data-sna-role="steer-greetings-pill"]');
     assert.equal(await page.textContent('[data-sna-role="steer-greetings-pill"]'), '📖 1/3');
+
+    // Verify `unshallowCharacter(0)` ran AND `📖 1/3` is pinned FIRST in `.sna-steer-row` (fully visible inside 390px phone viewport without horizontal scrolling!)
+    const pillPlacement = await page.evaluate(() => {
+      const greetEl = document.querySelector('[data-sna-role="steer-greetings-pill"]');
+      const noteEl = document.querySelector('[data-sna-steer-action="toggle-note"]');
+      const gr = greetEl.getBoundingClientRect();
+      const nr = noteEl.getBoundingClientRect();
+      return {
+        unshallowCalls: window.__unshallowCalls,
+        greetLeft: gr.left,
+        greetRight: gr.right,
+        greetWidth: gr.width,
+        noteLeft: nr.left,
+        viewportWidth: window.innerWidth,
+      };
+    });
+    assert.equal(pillPlacement.unshallowCalls, 1, 'CHAT_CHANGED must unshallow lazy character card');
+    assert.ok(
+      pillPlacement.greetWidth > 20 &&
+        pillPlacement.greetLeft >= 0 &&
+        pillPlacement.greetRight <= pillPlacement.viewportWidth,
+      `📖 1/3 pill must be visible on 390px phone screen without scrolling, got left=${pillPlacement.greetLeft}, right=${pillPlacement.greetRight}`,
+    );
+    assert.ok(
+      pillPlacement.greetLeft < pillPlacement.noteLeft,
+      '📖 1/3 pill must be positioned ahead of 🎬 Note pill so mobile overflow never clips it',
+    );
 
     // Tap 📖 1/3 -> open Scenes sheet -> type custom time-skip note sequentially (Gboard focus check!) -> Start Scene 2!
     await page.click('[data-sna-role="steer-greetings-pill"]');

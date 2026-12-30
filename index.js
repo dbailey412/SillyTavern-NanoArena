@@ -28,6 +28,7 @@ import { getActivePresetName } from './src/preset-assembler.js';
 import { createReviseSheetController } from './src/revise-ui.js';
 import { applySamplersToActiveSettings, buildSamplerArenaSlots } from './src/sampler-spice.js';
 import { checkAndUpdateNanoArena, healPresetAutoGuardGit } from './src/self-update.js';
+import { ensureActiveCharacterHydrated } from './src/sequential-greetings.js';
 import { createSettingsUiController } from './src/settings-panel.js';
 import { getArenaSlots, getExtensionSettings, saveExtensionSettings } from './src/settings.js';
 import { createSteeringBarController } from './src/steering-bar.js';
@@ -67,12 +68,41 @@ let stitchSheetCtrl = null;
 let reviseSheetCtrl = null;
 let greetingsSheetCtrl = null;
 
+function refreshLiveContext() {
+  const fresh = globalThis.SillyTavern?.getContext?.();
+  if (fresh) {
+    state.context = fresh;
+  }
+  return state.context;
+}
+
+function hydrateCurrentCharacterAndRender() {
+  const ctx = refreshLiveContext();
+  if (!ctx) return;
+  void ensureActiveCharacterHydrated(ctx).then((changed) => {
+    if (changed) {
+      refreshLiveContext();
+      steeringBarCtrl?.render();
+      if (greetingsSheetCtrl?.isOpen()) {
+        greetingsSheetCtrl.render();
+      }
+    }
+  });
+}
+
 function getState() {
+  refreshLiveContext();
   return state;
 }
 
 function getCurrentChatId() {
-  return state.context?.chatId ?? null;
+  const ctx = refreshLiveContext();
+  if (!ctx) return null;
+  if (ctx.chatId !== undefined && ctx.chatId !== null) return ctx.chatId;
+  if (typeof ctx.getCurrentChatId === 'function') {
+    return ctx.getCurrentChatId() ?? null;
+  }
+  return null;
 }
 
 function getResumableArenaSummary() {
@@ -255,6 +285,7 @@ function rebuildCatalogMap(models) {
 }
 
 function syncSelectAndGuard({ rebuildSelect = true, runGuard = true } = {}) {
+  refreshLiveContext();
   const doc = globalThis.document;
   bindDomHostListeners();
 
@@ -298,6 +329,7 @@ function syncSelectAndGuard({ rebuildSelect = true, runGuard = true } = {}) {
   if (modalCtrl?.isOpen()) {
     modalCtrl.render();
   }
+  hydrateCurrentCharacterAndRender();
 }
 
 async function refreshCatalog(forceRefresh = false) {
@@ -496,6 +528,7 @@ async function handleHealPresetAutoGuard(force = false) {
 }
 
 function handleChatChanged() {
+  refreshLiveContext();
   // 1. Preserve any in-progress Arena run under its OWN old chatId, aborting active streams so
   //    nothing leaks into the newly opened chat (and switching back later lets you resume it!)
   if (state.activeArenaRun) {
@@ -527,6 +560,7 @@ function handleChatChanged() {
   if (modalCtrl?.isOpen()) {
     modalCtrl.render();
   }
+  hydrateCurrentCharacterAndRender();
 }
 
 /**
@@ -616,10 +650,17 @@ function bindEventSourceListeners() {
     });
   }
 
-  const messageUiEvents = [eventTypes.MESSAGE_RECEIVED, eventTypes.MESSAGE_SWIPED].filter(Boolean);
+  const messageUiEvents = [
+    eventTypes.MESSAGE_RECEIVED,
+    eventTypes.MESSAGE_SWIPED,
+    eventTypes.CHARACTER_MESSAGE_RENDERED,
+    'character_message_rendered',
+  ].filter(Boolean);
   for (const evt of new Set(messageUiEvents)) {
     eventSource.on(evt, () => {
+      refreshLiveContext();
       steeringBarCtrl?.render();
+      hydrateCurrentCharacterAndRender();
     });
   }
 }
@@ -896,6 +937,7 @@ export async function initNanoArena() {
   steeringBarCtrl.render();
   bindDomHostListeners();
   bindEventSourceListeners();
+  hydrateCurrentCharacterAndRender();
 
   // Expose safe public API for debugging, slash macros, and Playwright verification
   globalThis.SillyTavernNanoArena = {

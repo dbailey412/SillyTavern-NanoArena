@@ -4,16 +4,166 @@ const SETVAR_STRIP_RE =
   /\{\{(?:setvar|setglobalvar|addvar|addglobalvar|incvar|incglobalvar|decvar|decglobalvar)::[\s\S]*?\}\}/gi;
 
 /**
+ * Always resolve a fresh SillyTavern context snapshot when available because
+ * `SillyTavern.getContext()` copies plain values (`characterId`, `groupId`, `chatId`,
+ * `name1`, `name2`) at call time rather than exposing live getters.
+ */
+export function getFreshContext(context) {
+  const live = globalThis.SillyTavern?.getContext?.();
+  if (!live) return context || null;
+  if (!context || live === context) return live;
+  // Prefer live SillyTavern snapshot whenever live exposes characters or characterId
+  if (
+    live.characterId !== undefined ||
+    live.characters !== undefined ||
+    context.characterId === undefined
+  ) {
+    return live;
+  }
+  return context;
+}
+
+/**
  * Resolve the active single character object from SillyTavern / TauriTavern context.
  * Returns `null` when no character is open or when inside a multi-character group chat.
  */
-export function resolveActiveCharacter(context) {
+export function resolveActiveCharacter(rawContext) {
+  const context = getFreshContext(rawContext);
   if (!context || context.groupId) return null;
-  const charId = context.characterId;
-  if (charId === undefined || charId === null || charId === '') return null;
   const chars = context.characters;
   if (!chars || typeof chars !== 'object') return null;
-  return chars[charId] || null;
+
+  const charId = context.characterId;
+  if (charId !== undefined && charId !== null && charId !== '' && chars[charId]) {
+    return chars[charId];
+  }
+
+  // Fallback by active character display name (`name2`) when `this_chid` hasn't synced yet
+  const targetName = typeof context.name2 === 'string' ? context.name2.trim() : '';
+  if (targetName && Array.isArray(chars)) {
+    const byName = chars.find(
+      (c) => c && (c.name === targetName || c.data?.name === targetName),
+    );
+    if (byName) return byName;
+  }
+  return null;
+}
+
+const hydratedCharacterAvatars = new Set();
+const inFlightCharacterHydrations = new Map();
+
+/**
+ * Ensure the active character's full card fields (`first_mes` & `data.alternate_greetings`)
+ * are hydrated when SillyTavern 1.19+ / TauriTavern lazy-loads shallow character entries.
+ * Returns `true` if new greeting/card data was hydrated.
+ */
+export async function ensureActiveCharacterHydrated(
+  rawContext,
+  { fetchImpl = globalThis.fetch } = {},
+) {
+  const context = getFreshContext(rawContext);
+  const char = resolveActiveCharacter(context);
+  if (!char) return false;
+
+  const alreadyHasAlts =
+    Array.isArray(char.data?.alternate_greetings) || Array.isArray(char.alternate_greetings);
+  if (!char.shallow && alreadyHasAlts) {
+    return false;
+  }
+
+  const avatarKey = String(char.avatar || context?.characterId || char.name || '').trim();
+  if (!char.shallow && avatarKey && hydratedCharacterAvatars.has(avatarKey)) {
+    return false;
+  }
+  if (avatarKey && inFlightCharacterHydrations.has(avatarKey)) {
+    return inFlightCharacterHydrations.get(avatarKey);
+  }
+
+  const task = (async () => {
+    let changed = false;
+    const beforeCount = Array.isArray(char.data?.alternate_greetings)
+      ? char.data.alternate_greetings.length
+      : -1;
+
+    if (
+      typeof context?.unshallowCharacter === 'function' &&
+      context.characterId !== undefined &&
+      context.characterId !== null &&
+      context.characterId !== ''
+    ) {
+      try {
+        await context.unshallowCharacter(context.characterId);
+        const refreshed = resolveActiveCharacter(context);
+        const afterCount = Array.isArray(refreshed?.data?.alternate_greetings)
+          ? refreshed.data.alternate_greetings.length
+          : -1;
+        if (afterCount !== beforeCount || !refreshed?.shallow) {
+          changed = true;
+        }
+      } catch {
+        // Fall through to /api/characters/get if needed
+      }
+    }
+
+    const latestChar = resolveActiveCharacter(context) || char;
+    const stillMissingAlts =
+      !Array.isArray(latestChar?.data?.alternate_greetings) &&
+      !Array.isArray(latestChar?.alternate_greetings);
+
+    if (
+      (latestChar?.shallow || stillMissingAlts) &&
+      latestChar?.avatar &&
+      typeof fetchImpl === 'function'
+    ) {
+      try {
+        const headers =
+          typeof context?.getRequestHeaders === 'function'
+            ? context.getRequestHeaders()
+            : { 'Content-Type': 'application/json' };
+        const res = await fetchImpl('/api/characters/get', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ avatar_url: latestChar.avatar }),
+        });
+        if (res?.ok) {
+          const fullCard = await res.json();
+          if (fullCard && typeof fullCard === 'object') {
+            if (typeof fullCard.first_mes === 'string' && !latestChar.first_mes) {
+              latestChar.first_mes = fullCard.first_mes;
+            }
+            const nextAlts =
+              fullCard.data?.alternate_greetings ?? fullCard.alternate_greetings ?? null;
+            if (Array.isArray(nextAlts)) {
+              if (!latestChar.data || typeof latestChar.data !== 'object') {
+                latestChar.data = {};
+              }
+              latestChar.data.alternate_greetings = nextAlts;
+              latestChar.shallow = false;
+              changed = true;
+            }
+          }
+        }
+      } catch {
+        // Ignore network/mock-host 404
+      }
+    }
+
+    if (avatarKey) {
+      hydratedCharacterAvatars.add(avatarKey);
+    }
+    return changed;
+  })();
+
+  if (avatarKey) {
+    inFlightCharacterHydrations.set(avatarKey, task);
+  }
+  try {
+    return await task;
+  } finally {
+    if (avatarKey) {
+      inFlightCharacterHydrations.delete(avatarKey);
+    }
+  }
 }
 
 /**
@@ -71,7 +221,8 @@ function normalizeMatchFingerprint(text, { userName = 'User', charName = 'Charac
 /**
  * Extract all playable greetings (`[first_mes, ...alternate_greetings]`) from the active character card.
  */
-export function getCharacterGreetings(context) {
+export function getCharacterGreetings(rawContext) {
+  const context = getFreshContext(rawContext);
   const char = resolveActiveCharacter(context);
   if (!char) return [];
 
@@ -79,11 +230,26 @@ export function getCharacterGreetings(context) {
   const charName = char.name || char.data?.name || context?.name2 || 'Character';
 
   const primary = String(char.first_mes ?? char.data?.first_mes ?? '');
-  const alternatesRaw = Array.isArray(char.data?.alternate_greetings)
+  let alternatesRaw = Array.isArray(char.data?.alternate_greetings)
     ? char.data.alternate_greetings
     : Array.isArray(char.alternate_greetings)
       ? char.alternate_greetings
-      : [];
+      : null;
+
+  if (!alternatesRaw && typeof char.json_data === 'string' && char.json_data.trim()) {
+    try {
+      const parsed = JSON.parse(char.json_data);
+      const fromJson = parsed?.data?.alternate_greetings ?? parsed?.alternate_greetings;
+      if (Array.isArray(fromJson)) {
+        alternatesRaw = fromJson;
+      }
+    } catch {
+      // Ignore malformed json_data
+    }
+  }
+  if (!Array.isArray(alternatesRaw)) {
+    alternatesRaw = [];
+  }
 
   const combined = [primary, ...alternatesRaw];
   const entries = [];
@@ -115,7 +281,8 @@ export function getCharacterGreetings(context) {
  * - which scene is up next (`nextGreeting`), and
  * - whether the trailing turn is an undoable scene insertion (`canUndoLastInsert`).
  */
-export function inspectChatGreetingProgress(context) {
+export function inspectChatGreetingProgress(rawContext) {
+  const context = getFreshContext(rawContext);
   const char = resolveActiveCharacter(context);
   const charName = char?.name || char?.data?.name || context?.name2 || 'Character';
   const userName = context?.name1 || 'User';
@@ -249,13 +416,14 @@ export function buildDefaultSceneTransitionText(sceneNumber, title = '') {
  * WITHOUT resetting chat history, WTracker state, or Summaryception memory!
  */
 export async function appendSequentialGreetingToChat({
-  context,
+  context: rawContext,
   greetingIndex,
   insertTransition = true,
   customTransitionText = '',
   expectedChatId = undefined,
   regexTransform = null,
 }) {
+  const context = getFreshContext(rawContext);
   if (!context || !Array.isArray(context.chat)) {
     throw new Error('Open a character chat before starting the next scene.');
   }
@@ -403,7 +571,8 @@ export async function appendSequentialGreetingToChat({
  * Undo the most recently inserted sequential greeting (and its paired transition beat)
  * if it is still at the tail of `context.chat`.
  */
-export async function undoLastInsertedGreeting(context) {
+export async function undoLastInsertedGreeting(rawContext) {
+  const context = getFreshContext(rawContext);
   if (!context || !Array.isArray(context.chat) || context.chat.length === 0) {
     return { undone: false, reason: 'empty_chat' };
   }

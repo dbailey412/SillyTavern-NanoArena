@@ -2,6 +2,8 @@ import { sharedOverlayDismiss } from './overlay-dismiss.js';
 import {
   appendSequentialGreetingToChat,
   buildDefaultSceneTransitionText,
+  ensureActiveCharacterHydrated,
+  getFreshContext,
   inspectChatGreetingProgress,
   undoLastInsertedGreeting,
 } from './sequential-greetings.js';
@@ -302,7 +304,7 @@ export function createGreetingsSheetController({
   }
 
   function open() {
-    const { context } = getState();
+    const context = getFreshContext(getState().context);
     ensureSheet();
     targetChatId = context?.chatId ?? null;
     expandedIndices = new Set();
@@ -310,6 +312,11 @@ export function createGreetingsSheetController({
     backdropEl.classList.remove('sna-hidden');
     sharedOverlayDismiss.push('greetings-sheet', () => close());
     render();
+    void ensureActiveCharacterHydrated(context).then((changed) => {
+      if (changed && isOpen) {
+        render();
+      }
+    });
     // Scroll recommended next scene into view smoothly if below fold
     const nextCard = backdropEl.querySelector('.sna-greet-card-next');
     if (nextCard && typeof nextCard.scrollIntoView === 'function') {

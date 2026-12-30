@@ -88,6 +88,7 @@ export function createSettingsUiController({
       else if (action === 'refresh-catalog') onRefreshCatalog?.();
       else if (action === 'open-revise') onOpenRevise?.();
       else if (action === 'open-stitch') onOpenStitch?.();
+      else if (action === 'open-greetings') onOpenGreetings?.();
       else if (action === 'self-update') onSelfUpdate?.();
       else if (action === 'heal-preset-auto-guard') onHealPresetAutoGuard?.(true);
       else if (action === 'settings-add-same') {
@@ -277,6 +278,7 @@ export function createSettingsUiController({
         <button type="button" class="sna-btn" data-sna-settings-action="launch-arena" ${lineupCount < MIN_ARENA_MODELS ? 'disabled' : ''}>⚔️ Run Parallel Arena</button>
         <button type="button" class="sna-btn sna-btn-ghost" data-sna-settings-action="open-revise">✏️ Revise Last</button>
         <button type="button" class="sna-btn sna-btn-ghost" data-sna-settings-action="open-stitch">🧬 Stitch Swipes</button>
+        <button type="button" class="sna-btn sna-btn-ghost" data-sna-settings-action="open-greetings">📖 Scenes</button>
         <button type="button" class="sna-btn sna-btn-ghost" data-sna-settings-action="open-leaderboard">🏆 Leaderboard</button>
         <button type="button" class="sna-btn sna-btn-ghost" data-sna-settings-action="refresh-catalog">↻ Refresh</button>
       </div>

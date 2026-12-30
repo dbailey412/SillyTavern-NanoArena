@@ -352,6 +352,18 @@ export function createSteeringBarController({
 
     root.innerHTML = `
       <div class="sna-steer-row" role="toolbar" aria-label="NanoArena Composer Steering">
+        ${
+          greetProgress.hasMultipleGreetings
+            ? `<button
+                type="button"
+                class="sna-steer-pill ${greetProgress.nextGreeting ? 'sna-steer-pill-accent' : ''}"
+                data-sna-steer-action="open-greetings"
+                data-sna-role="steer-greetings-pill"
+                title="Play sequential alternate greetings with continuous memory (${greetProgress.playedCount}/${greetProgress.totalCount} played)"
+              >📖 ${greetProgress.playedCount}/${greetProgress.totalCount}</button>`
+            : ''
+        }
+
         <button
           type="button"
           class="sna-steer-pill ${hasNote || noteDrawerOpen ? 'sna-steer-pill-active' : ''}"
@@ -418,18 +430,6 @@ export function createSteeringBarController({
                 data-sna-steer-action="open-stitch"
                 title="Stitch latest assistant swipes together (${latestAssistant.swipeCount} swipes)"
               >🧬 Stitch</button>`
-            : ''
-        }
-
-        ${
-          greetProgress.hasMultipleGreetings
-            ? `<button
-                type="button"
-                class="sna-steer-pill ${greetProgress.nextGreeting ? 'sna-steer-pill-accent' : ''}"
-                data-sna-steer-action="open-greetings"
-                data-sna-role="steer-greetings-pill"
-                title="Play sequential alternate greetings with continuous memory (${greetProgress.playedCount}/${greetProgress.totalCount} played)"
-              >📖 ${greetProgress.playedCount}/${greetProgress.totalCount}</button>`
             : ''
         }
       </div>
