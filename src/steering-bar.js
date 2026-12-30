@@ -2,6 +2,7 @@ import { submitUserTextareaIfNeeded } from './arena-runner.js';
 import { MIN_ARENA_MODELS } from './constants.js';
 import { createDirectorNoteStore, injectDirectorNoteIntoMessages } from './director-note.js';
 import { runExpandOutline } from './revise-runner.js';
+import { inspectChatGreetingProgress } from './sequential-greetings.js';
 import { saveExtensionSettings } from './settings.js';
 import { findLatestAssistantMessage } from './stitch-engine.js';
 
@@ -27,6 +28,7 @@ export function createSteeringBarController({
   onLaunchArenaRegen,
   onOpenRevise,
   onOpenStitch,
+  onOpenGreetings = null,
   onToast,
   doc = globalThis.document,
 }) {
@@ -307,6 +309,11 @@ export function createSteeringBarController({
 
     if (action === 'open-stitch') {
       onOpenStitch?.();
+      return;
+    }
+
+    if (action === 'open-greetings') {
+      onOpenGreetings?.();
     }
   }
 
@@ -341,6 +348,7 @@ export function createSteeringBarController({
     const hasMultiSwipe = Boolean(latestAssistant && latestAssistant.swipeCount >= 2);
     const hasAssistant = Boolean(latestAssistant);
     const arenaCount = settings.arenaModels?.length || 0;
+    const greetProgress = inspectChatGreetingProgress(context);
 
     root.innerHTML = `
       <div class="sna-steer-row" role="toolbar" aria-label="NanoArena Composer Steering">
@@ -410,6 +418,18 @@ export function createSteeringBarController({
                 data-sna-steer-action="open-stitch"
                 title="Stitch latest assistant swipes together (${latestAssistant.swipeCount} swipes)"
               >🧬 Stitch</button>`
+            : ''
+        }
+
+        ${
+          greetProgress.hasMultipleGreetings
+            ? `<button
+                type="button"
+                class="sna-steer-pill ${greetProgress.nextGreeting ? 'sna-steer-pill-accent' : ''}"
+                data-sna-steer-action="open-greetings"
+                data-sna-role="steer-greetings-pill"
+                title="Play sequential alternate greetings with continuous memory (${greetProgress.playedCount}/${greetProgress.totalCount} played)"
+              >📖 ${greetProgress.playedCount}/${greetProgress.totalCount}</button>`
             : ''
         }
       </div>

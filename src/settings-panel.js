@@ -41,6 +41,7 @@ export function createSettingsUiController({
   onRefreshCatalog,
   onOpenRevise,
   onOpenStitch,
+  onOpenGreetings = null,
   onSelfUpdate,
   onHealPresetAutoGuard,
   doc = globalThis.document,
@@ -389,6 +390,11 @@ export function createSettingsUiController({
         comp: 'menu-item-stitch',
         label: '🧬 Stitch Latest Swipes',
         handler: () => onOpenStitch?.(),
+      },
+      {
+        comp: 'menu-item-greetings',
+        label: '📖 Sequential Greetings / Scenes',
+        handler: () => onOpenGreetings?.(),
       },
     ];
 

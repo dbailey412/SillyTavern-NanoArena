@@ -1,6 +1,6 @@
 export const EXTENSION_NAME = 'nano_arena';
 export const EXTENSION_DISPLAY_NAME = 'NanoGPT Curator & Arena';
-export const EXTENSION_VERSION = '2.2.5';
+export const EXTENSION_VERSION = '2.3.0';
 
 export const NANOGPT_SUB_URL = 'https://nano-gpt.com/api/subscription/v1/models';
 export const NANOGPT_DETAILED_URL = 'https://nano-gpt.com/api/v1/models?detailed=true';

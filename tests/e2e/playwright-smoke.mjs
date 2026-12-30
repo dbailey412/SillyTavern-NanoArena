@@ -1413,7 +1413,7 @@ async function runSmokeTest() {
     await page.click('[data-sna-component="curator-modal"] button[data-sna-modal-action="self-update"]');
     await page.waitForFunction(() => {
       const t = document.querySelector('[data-sna-component="toast"]');
-      return t && t.textContent.includes('NanoArena v2.2.5 is already on the latest commit');
+      return t && t.textContent.includes('NanoArena v2.3.0 is already on the latest commit');
     });
     assert.equal(legacyCalls.updates.length, preUpdateCalls + 1, 'Expected /api/extensions/update called once');
 
@@ -1757,6 +1757,76 @@ async function runSmokeTest() {
     assert.equal(generationRequests[generationRequests.length - 1].model, 'deepseek/deepseek-v4-flash');
     await page.click('button[data-sna-arena-action="discard"]');
     await page.waitForSelector('[data-sna-component="arena-drawer"]', { state: 'hidden' });
+
+    // 12g. v2.3.0 Sequential Alternate Greetings w/ Continuous Ongoing Memory:
+    // Verify 0 clutter when character has no alternate_greetings
+    const preGreetPillCount = await page.locator('[data-sna-role="steer-greetings-pill"]').count();
+    assert.equal(preGreetPillCount, 0, 'Steering Bar must hide 📖 pill on single-greeting cards');
+
+    // Attach a 3-scene character card with alternate_greetings and re-render Steering Bar
+    const preSceneChatLen = await page.evaluate(() => {
+      const ctx = window.SillyTavern.getContext();
+      ctx.characterId = 0;
+      ctx.characters = [
+        {
+          name: 'Megumin',
+          first_mes: 'Welcome, traveler!',
+          data: {
+            alternate_greetings: [
+              '**Scene 2: Crimson Guild Hall**\n\n"Morning {{user}}! Ready for our second quest together?" {{char}} grins.',
+              '**Scene 3: Castle Courtyard**\n\n"Final test of Explosion magic, {{user}}!"',
+            ],
+          },
+        },
+      ];
+      window.SillyTavernNanoArena.syncSelectAndGuard({ rebuildSelect: false, runGuard: false });
+      return ctx.chat.length;
+    });
+
+    await page.waitForSelector('[data-sna-role="steer-greetings-pill"]');
+    assert.equal(await page.textContent('[data-sna-role="steer-greetings-pill"]'), '📖 1/3');
+
+    // Tap 📖 1/3 -> open Scenes sheet -> type custom time-skip note sequentially (Gboard focus check!) -> Start Scene 2!
+    await page.click('[data-sna-role="steer-greetings-pill"]');
+    await page.waitForSelector('[data-sna-component="greetings-sheet"]:not(.sna-hidden)');
+    const transInput = page.locator('[data-sna-role="greet-transition-input"]');
+    await transInput.click();
+    await transInput.pressSequentially('*[Next morning at the guild hall]*', { delay: 8 });
+    const transStillFocused = await page.evaluate(
+      () => document.activeElement?.getAttribute('data-sna-role') === 'greet-transition-input',
+    );
+    assert.equal(transStillFocused, true, 'Typing transition note must never drop input focus');
+
+    await page.click('[data-sna-component="greetings-sheet"] button[data-sna-greet-action="start-scene"][data-sna-greet-index="1"]');
+    await page.waitForSelector('[data-sna-component="greetings-sheet"]', { state: 'hidden' });
+
+    const postSceneCheck = await page.evaluate(() => {
+      const ctx = window.SillyTavern.getContext();
+      return {
+        chatLen: ctx.chat.length,
+        firstMes: ctx.chat[0]?.mes,
+        transMes: ctx.chat[ctx.chat.length - 2]?.mes,
+        transIsUser: ctx.chat[ctx.chat.length - 2]?.is_user,
+        scene2Mes: ctx.chat[ctx.chat.length - 1]?.mes,
+        scene2IsUser: ctx.chat[ctx.chat.length - 1]?.is_user,
+      };
+    });
+    assert.equal(postSceneCheck.chatLen, preSceneChatLen + 2, 'Should append transition beat + Scene 2 greeting');
+    assert.equal(postSceneCheck.firstMes, 'Welcome, traveler!', 'Earlier chat memory must remain intact');
+    assert.equal(postSceneCheck.transIsUser, true);
+    assert.equal(postSceneCheck.transMes, '*[Next morning at the guild hall]*');
+    assert.equal(postSceneCheck.scene2IsUser, false);
+    assert.ok(postSceneCheck.scene2Mes.includes('Morning Dan! Ready for our second quest together?'));
+    assert.equal(await page.textContent('[data-sna-role="steer-greetings-pill"]'), '📖 2/3');
+
+    // Reopen 📖 2/3 -> tap ↩ Undo Last Scene -> verify atomic rollback to 📖 1/3!
+    await page.click('[data-sna-role="steer-greetings-pill"]');
+    await page.waitForSelector('[data-sna-role="greet-undo-bar"]');
+    await page.click('button[data-sna-greet-action="undo-last-scene"]');
+    await page.click('button[data-sna-greet-action="close"]');
+    assert.equal(await page.textContent('[data-sna-role="steer-greetings-pill"]'), '📖 1/3');
+    const afterUndoLen = await page.evaluate(() => window.SillyTavern.getContext().chat.length);
+    assert.equal(afterUndoLen, preSceneChatLen, 'Undo must remove both Scene 2 greeting and paired transition beat');
 
     // 13. CRITICAL: Verify ZERO unauthorized custom elements were ever inserted inside #chat OR #sheld!
     const finalDomSafety = await page.evaluate(() => ({

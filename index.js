@@ -23,6 +23,7 @@ import {
   syncOpenAiModelList,
 } from './src/curator-sync.js';
 import { createDirectorNoteStore } from './src/director-note.js';
+import { createGreetingsSheetController } from './src/greetings-ui.js';
 import { getActivePresetName } from './src/preset-assembler.js';
 import { createReviseSheetController } from './src/revise-ui.js';
 import { applySamplersToActiveSettings, buildSamplerArenaSlots } from './src/sampler-spice.js';
@@ -64,6 +65,7 @@ let directorNoteStore = null;
 let steeringBarCtrl = null;
 let stitchSheetCtrl = null;
 let reviseSheetCtrl = null;
+let greetingsSheetCtrl = null;
 
 function getState() {
   return state;
@@ -518,6 +520,7 @@ function handleChatChanged() {
   directorNoteStore?.clear?.({ silent: true });
   reviseSheetCtrl?.close?.();
   stitchSheetCtrl?.close?.();
+  greetingsSheetCtrl?.close?.();
 
   steeringBarCtrl?.render();
   settingsUiCtrl?.render();
@@ -823,6 +826,16 @@ export async function initNanoArena() {
     },
   });
 
+  greetingsSheetCtrl = createGreetingsSheetController({
+    getState,
+    onChanged() {
+      steeringBarCtrl?.render();
+    },
+    onToast(msg) {
+      drawerCtrl?.showToast(msg);
+    },
+  });
+
   steeringBarCtrl = createSteeringBarController({
     getState,
     directorNoteStore,
@@ -834,6 +847,9 @@ export async function initNanoArena() {
     },
     onOpenStitch() {
       stitchSheetCtrl?.open();
+    },
+    onOpenGreetings() {
+      greetingsSheetCtrl?.open();
     },
     onToast(msg) {
       drawerCtrl?.showToast(msg);
@@ -864,6 +880,9 @@ export async function initNanoArena() {
     onOpenStitch() {
       stitchSheetCtrl?.open();
     },
+    onOpenGreetings() {
+      greetingsSheetCtrl?.open();
+    },
     onSelfUpdate() {
       return handleSelfUpdate();
     },
@@ -892,6 +911,7 @@ export async function initNanoArena() {
     syncSelectAndGuard,
     openRevise: () => reviseSheetCtrl?.open(),
     openStitch: () => stitchSheetCtrl?.open(),
+    openGreetings: () => greetingsSheetCtrl?.open(),
     getDirectorNote: () => directorNoteStore?.get() || '',
     setDirectorNote: (val) => directorNoteStore?.set(val),
     checkSelfUpdate: (opts) => handleSelfUpdate(opts),
