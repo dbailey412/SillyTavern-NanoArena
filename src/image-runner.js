@@ -933,7 +933,19 @@ export async function generateSingleNanoGptImage({
     });
 
     // Fallback to OpenAI-compatible NanoGPT images endpoint if host lacks `/api/sd/nanogpt/generate`
-    if (res.status === 404 && cleanKey) {
+    // (e.g. TauriTavern Android returns HTTP 501: "Cloud provider endpoints are not implemented in this build.")
+    const proxyUnsupported = res.status === 404 || res.status === 405 || res.status === 501;
+    if (proxyUnsupported && cleanKey) {
+      const openAiPayload = {
+        model: cleanModelId,
+        prompt: trimmedPrompt,
+        size: resSpec.wireValue || `${resSpec.width}x${resSpec.height}`,
+        n: 1,
+        response_format: 'b64_json',
+      };
+      if (String(negativePrompt || '').trim()) {
+        openAiPayload.negative_prompt = String(negativePrompt).trim();
+      }
       res = await fetchImpl(NANOGPT_OPENAI_IMAGES_URL, {
         method: 'POST',
         headers: {
@@ -942,15 +954,13 @@ export async function generateSingleNanoGptImage({
           Authorization: `Bearer ${cleanKey}`,
           'x-api-key': cleanKey,
         },
-        body: JSON.stringify({
-          model: cleanModelId,
-          prompt: trimmedPrompt,
-          size: resSpec.wireValue || `${resSpec.width}x${resSpec.height}`,
-          n: 1,
-          response_format: 'b64_json',
-        }),
+        body: JSON.stringify(openAiPayload),
         signal,
       });
+    } else if (proxyUnsupported && !cleanKey) {
+      throw new Error(
+        `This host does not implement /api/sd/nanogpt/generate (HTTP ${res.status}). Save your device-local NanoGPT API key in ⚡ Usage & Quota to generate images directly via NanoGPT.`,
+      );
     }
 
     if (!res.ok) {

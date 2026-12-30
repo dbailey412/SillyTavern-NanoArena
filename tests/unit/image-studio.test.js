@@ -898,4 +898,69 @@ test('Auto-Illustrate skips greeting_chapter & uncommitted Text Arena, enforces 
   assert.ok(toasts.some((t) => t.includes('Daily Sub images exhausted')));
 });
 
+test('HTTP 501 on /api/sd/nanogpt/generate falls back to NanoGPT direct OpenAI images endpoint when local key is saved', async () => {
+  const calls = [];
+  const storeMap = new Map();
+  const storage = {
+    getItem: (k) => (storeMap.has(k) ? storeMap.get(k) : null),
+    setItem: (k, v) => storeMap.set(k, String(v)),
+    removeItem: (k) => storeMap.delete(k),
+  };
+  const fakeFetch = async (url, init = {}) => {
+    const body = init.body ? JSON.parse(init.body) : {};
+    calls.push({ url: String(url), body, headers: init.headers || {} });
+    if (String(url) === '/api/sd/nanogpt/generate') {
+      return new Response(
+        JSON.stringify({ error: 'Cloud provider endpoints are not implemented in this build.' }),
+        { status: 501, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    if (String(url) === 'https://nano-gpt.com/api/v1/images/generations') {
+      return new Response(
+        JSON.stringify({ data: [{ b64_json: 'RkFMTEJBQ0tfUE5H' }] }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    throw new Error(`Unexpected URL: ${url}`);
+  };
+
+  // 1) With local NanoGPT key saved: transparently falls back to /api/v1/images/generations
+  const res = await generateSingleNanoGptImage({
+    modelId: 'z-image-turbo',
+    modelMeta: { id: 'z-image-turbo', name: 'Z Image Turbo', tier: 'sub', minPaygUsd: 0.0119 },
+    prompt: 'Moonlit tavern courtyard',
+    negativePrompt: 'blurry',
+    resolutionSpec: { width: 720, height: 1280, wireValue: '720*1280', priceUsd: 0.0119 },
+    usageApiKey: 'sk-nano-test-key',
+    storage,
+    fetchImpl: fakeFetch,
+  });
+
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].url, '/api/sd/nanogpt/generate');
+  assert.equal(calls[1].url, 'https://nano-gpt.com/api/v1/images/generations');
+  assert.equal(calls[1].body.model, 'z-image-turbo');
+  assert.equal(calls[1].body.size, '720*1280');
+  assert.equal(calls[1].body.negative_prompt, 'blurry');
+  assert.equal(calls[1].headers.Authorization, 'Bearer sk-nano-test-key');
+  assert.equal(res.base64Data, 'RkFMTEJBQ0tfUE5H');
+  assert.equal(res.billedUsd, 0);
+  assert.equal(res.subSavedUsd, 0.0119);
+
+  // 2) Without local key: throws actionable guidance pointing to ⚡ Usage & Quota
+  await assert.rejects(
+    () =>
+      generateSingleNanoGptImage({
+        modelId: 'chroma',
+        modelMeta: { id: 'chroma', name: 'Chroma', tier: 'sub' },
+        prompt: 'Moonlit tavern courtyard',
+        usageApiKey: '',
+        storage,
+        fetchImpl: fakeFetch,
+      }),
+    /Save your device-local NanoGPT API key in ⚡ Usage & Quota/,
+  );
+});
+
+
 
