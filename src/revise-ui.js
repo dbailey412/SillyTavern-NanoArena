@@ -24,6 +24,7 @@ function escapeHtml(str) {
 export function createReviseSheetController({
   getState,
   onCommitted,
+  onHelperUsage = null,
   onToast,
   doc = globalThis.document,
 }) {
@@ -167,6 +168,13 @@ export function createReviseSheetController({
         });
         revisedText = res.content;
         lastRunMeta = res;
+        if (res?.costInfo) {
+          onHelperUsage?.({
+            helperAction: 'revise',
+            modelId: res.modelId,
+            costInfo: res.costInfo,
+          });
+        }
       } catch (err) {
         if (err?.name !== 'AbortError') {
           errorMsg = err?.message || String(err);

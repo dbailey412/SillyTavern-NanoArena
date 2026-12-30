@@ -9,6 +9,7 @@ import { applyModelReasoningGuard } from './reasoning.js';
 import { sanitizeOutboundSamplersForModel } from './sampler-spice.js';
 import { fetchWithWatchdog, readChatCompletionResponse } from './sse-parser.js';
 import { findLatestAssistantMessage } from './stitch-engine.js';
+import { calculateGenerationCost, messagesToText } from './usage-tracker.js';
 import { sharedWakeLock } from './wake-lock.js';
 
 function applyCleanEditorPayloadDefaults(generateData, { modelId, modelMeta, baseOai }) {
@@ -266,9 +267,22 @@ export async function runSurgicalRevise({
     );
 
     const result = await readChatCompletionResponse(response, { onDelta, signal });
+    const isPaygBilled =
+      target.source === 'nanogpt' ? Boolean(generateData.nanogpt_payg_override) : true;
+    const costInfo = calculateGenerationCost({
+      modelId: target.modelId,
+      catalogMap,
+      isPaygBilled,
+      usage: result.usage || null,
+      fallbackPromptText: messagesToText(messages),
+      fallbackCompletionText: result.content,
+      fallbackReasoningText: result.reasoning,
+    });
     return {
       content: result.content,
       reasoning: result.reasoning,
+      usage: result.usage || null,
+      costInfo,
       modelId: target.modelId,
       tier: target.tier,
       mode: target.mode,
@@ -355,9 +369,22 @@ export async function runExpandOutline({
     );
 
     const result = await readChatCompletionResponse(response, { onDelta, signal });
+    const isPaygBilled =
+      target.source === 'nanogpt' ? Boolean(generateData.nanogpt_payg_override) : true;
+    const costInfo = calculateGenerationCost({
+      modelId: target.modelId,
+      catalogMap,
+      isPaygBilled,
+      usage: result.usage || null,
+      fallbackPromptText: messagesToText(messages),
+      fallbackCompletionText: result.content,
+      fallbackReasoningText: result.reasoning,
+    });
     return {
       content: result.content,
       reasoning: result.reasoning,
+      usage: result.usage || null,
+      costInfo,
       modelId: target.modelId,
       tier: target.tier,
       mode: target.mode,

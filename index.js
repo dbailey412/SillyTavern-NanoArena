@@ -34,6 +34,8 @@ import { getArenaSlots, getExtensionSettings, saveExtensionSettings } from './sr
 import { createSteeringBarController } from './src/steering-bar.js';
 import { commitArenaStitchedResult } from './src/stitch-engine.js';
 import { createStitchSheetController } from './src/stitch-ui.js';
+import { createUsageTracker } from './src/usage-tracker.js';
+import { createUsageSheetController } from './src/usage-ui.js';
 import { sharedWakeLock } from './src/wake-lock.js';
 
 const state = {
@@ -67,6 +69,32 @@ let steeringBarCtrl = null;
 let stitchSheetCtrl = null;
 let reviseSheetCtrl = null;
 let greetingsSheetCtrl = null;
+let usageSheetCtrl = null;
+
+const usageTracker = createUsageTracker({
+  onChange() {
+    steeringBarCtrl?.render();
+    if (usageSheetCtrl?.isOpen()) {
+      usageSheetCtrl.render();
+    }
+  },
+});
+
+function handleArenaUsageUpdate(runState, opts = {}) {
+  if (!runState) return;
+  if (opts?.candidateFinished?.costInfo) {
+    usageTracker.recordArenaRun(runState);
+    void usageTracker.refreshAccountUsage({ force: false });
+  } else if (opts?.immediate && runState.candidates?.some((c) => c?.costInfo)) {
+    usageTracker.recordArenaRun(runState);
+  }
+}
+
+function handleHelperUsage(info) {
+  if (!info?.costInfo) return;
+  usageTracker.recordHelperGeneration(info);
+  void usageTracker.refreshAccountUsage({ force: false });
+}
 
 function refreshLiveContext() {
   const fresh = globalThis.SillyTavern?.getContext?.();
@@ -227,6 +255,7 @@ function resumeLastArena({ focusCardIndex = null, skipAutoSwap = false } = {}) {
         openaiMod: state.openaiMod,
         doc: globalThis.document,
         onUpdate(updated, opts) {
+          handleArenaUsageUpdate(updated, opts);
           persistRunSnapshot(updated, { immediate: Boolean(opts?.immediate) });
           drawerCtrl?.updateRun(updated, opts);
         },
@@ -244,6 +273,7 @@ function resumeLastArena({ focusCardIndex = null, skipAutoSwap = false } = {}) {
         openaiMod: state.openaiMod,
         doc: globalThis.document,
         onUpdate(updated, updOpts) {
+          handleArenaUsageUpdate(updated, updOpts);
           persistRunSnapshot(updated, { immediate: Boolean(updOpts?.immediate) });
           drawerCtrl?.updateRun(updated, updOpts);
         },
@@ -449,6 +479,7 @@ async function handleLaunchArena(customLineup = null, options = {}) {
       consumeDirectorNote: () => directorNoteStore?.consume() || '',
       skipUserSubmit: Boolean(options?.skipUserSubmit),
       onUpdate(updated, updateOpts) {
+        handleArenaUsageUpdate(updated, updateOpts);
         persistRunSnapshot(updated, { immediate: Boolean(updateOpts?.immediate) });
         drawerCtrl?.updateRun(updated, updateOpts);
         if (updateOpts?.immediate && modalCtrl?.isOpen()) {
@@ -554,6 +585,8 @@ function handleChatChanged() {
   reviseSheetCtrl?.close?.();
   stitchSheetCtrl?.close?.();
   greetingsSheetCtrl?.close?.();
+  usageSheetCtrl?.close?.();
+  usageTracker.seedExistingChatMessages(state.context);
 
   steeringBarCtrl?.render();
   settingsUiCtrl?.render();
@@ -650,14 +683,30 @@ function bindEventSourceListeners() {
     });
   }
 
-  const messageUiEvents = [
+  const messageTrackEvents = [
     eventTypes.MESSAGE_RECEIVED,
-    eventTypes.MESSAGE_SWIPED,
     eventTypes.CHARACTER_MESSAGE_RENDERED,
     'character_message_rendered',
   ].filter(Boolean);
-  for (const evt of new Set(messageUiEvents)) {
-    eventSource.on(evt, () => {
+  for (const evt of new Set(messageTrackEvents)) {
+    eventSource.on(evt, (messageIndex) => {
+      refreshLiveContext();
+      const recorded = usageTracker.recordSingleModelChatMessage({
+        context: state.context,
+        messageIndex: typeof messageIndex === 'number' ? messageIndex : null,
+        catalogMap: state.catalogMap,
+        openaiMod: state.openaiMod,
+      });
+      if (recorded) {
+        void usageTracker.refreshAccountUsage({ force: false });
+      }
+      steeringBarCtrl?.render();
+      hydrateCurrentCharacterAndRender();
+    });
+  }
+
+  if (eventTypes.MESSAGE_SWIPED) {
+    eventSource.on(eventTypes.MESSAGE_SWIPED, () => {
       refreshLiveContext();
       steeringBarCtrl?.render();
       hydrateCurrentCharacterAndRender();
@@ -755,6 +804,7 @@ export async function initNanoArena() {
           openaiMod: state.openaiMod,
           doc: globalThis.document,
           onUpdate(updated, opts) {
+            handleArenaUsageUpdate(updated, opts);
             persistRunSnapshot(updated, { immediate: Boolean(opts?.immediate) });
             drawerCtrl?.updateRun(updated, opts);
           },
@@ -798,6 +848,7 @@ export async function initNanoArena() {
       settingsUiCtrl?.render();
       if (modalCtrl?.isOpen()) modalCtrl.render();
     },
+    onHelperUsage: handleHelperUsage,
     async onPickWinner(runState, candId) {
       const result = await commitArenaWinner({
         runState,
@@ -862,6 +913,7 @@ export async function initNanoArena() {
     onCommitted() {
       steeringBarCtrl?.render();
     },
+    onHelperUsage: handleHelperUsage,
     onToast(msg) {
       drawerCtrl?.showToast(msg);
     },
@@ -877,9 +929,17 @@ export async function initNanoArena() {
     },
   });
 
+  usageSheetCtrl = createUsageSheetController({
+    usageTracker,
+    onToast(msg) {
+      drawerCtrl?.showToast(msg);
+    },
+  });
+
   steeringBarCtrl = createSteeringBarController({
     getState,
     directorNoteStore,
+    getUsageSummary: () => usageTracker.getSummary(),
     onLaunchArenaRegen() {
       return handleLaunchArena(null, { skipUserSubmit: true });
     },
@@ -892,6 +952,10 @@ export async function initNanoArena() {
     onOpenGreetings() {
       greetingsSheetCtrl?.open();
     },
+    onOpenUsage() {
+      usageSheetCtrl?.open();
+    },
+    onHelperUsage: handleHelperUsage,
     onToast(msg) {
       drawerCtrl?.showToast(msg);
     },
@@ -924,6 +988,9 @@ export async function initNanoArena() {
     onOpenGreetings() {
       greetingsSheetCtrl?.open();
     },
+    onOpenUsage() {
+      usageSheetCtrl?.open();
+    },
     onSelfUpdate() {
       return handleSelfUpdate();
     },
@@ -932,6 +999,7 @@ export async function initNanoArena() {
     },
   });
 
+  usageTracker.seedExistingChatMessages(state.context);
   toolbarCtrl.render();
   settingsUiCtrl.render();
   steeringBarCtrl.render();
@@ -954,6 +1022,10 @@ export async function initNanoArena() {
     openRevise: () => reviseSheetCtrl?.open(),
     openStitch: () => stitchSheetCtrl?.open(),
     openGreetings: () => greetingsSheetCtrl?.open(),
+    getUsageSummary: () => usageTracker.getSummary(),
+    openUsage: () => usageSheetCtrl?.open(),
+    setUsageApiKey: (k) => usageTracker.setApiKey(k),
+    refreshUsage: (opts) => usageTracker.refreshAccountUsage(opts),
     getDirectorNote: () => directorNoteStore?.get() || '',
     setDirectorNote: (val) => directorNoteStore?.set(val),
     checkSelfUpdate: (opts) => handleSelfUpdate(opts),
@@ -967,6 +1039,10 @@ export async function initNanoArena() {
         ...opts,
       }),
   };
+
+  if (usageTracker.hasApiKey()) {
+    void usageTracker.refreshAccountUsage({ force: true });
+  }
 
   // Automatic one-time (or pending-recovery) Preset-Auto-Guard Git source metadata healer (non-blocking)
   if (

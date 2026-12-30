@@ -20,6 +20,7 @@ import {
 } from './settings.js';
 import { buildDonorsFromArenaRun, createStitchSession } from './stitch-engine.js';
 import { mountStitchWorkspace } from './stitch-ui.js';
+import { formatCardCostChip, formatCompactTokens } from './usage-tracker.js';
 import { sharedWakeLock } from './wake-lock.js';
 
 function escapeHtml(str) {
@@ -1074,6 +1075,7 @@ export function createArenaDrawerController({
   onPersistRun = null,
   onMinimizeRun = null,
   onDiscardRun = null,
+  onHelperUsage = null,
   doc = globalThis.document,
 }) {
   let drawerEl = null;
@@ -1450,6 +1452,13 @@ export function createArenaDrawerController({
           }
         },
       });
+      if (res?.costInfo) {
+        onHelperUsage?.({
+          helperAction: 'revise',
+          modelId: res.modelId,
+          costInfo: res.costInfo,
+        });
+      }
       if (res.content && res.content.trim()) {
         cand.content = res.content;
         cand.revisedContent = res.content;
@@ -1940,6 +1949,7 @@ export function createArenaDrawerController({
             <span class="sna-card-meta-badges" data-sna-card-part="meta-badges"></span>
             <span class="sna-chip" data-sna-timer="${escapeHtml(cand.id)}">0.0s</span>
             <span class="sna-chip" data-sna-wordcount="${escapeHtml(cand.id)}">0w</span>
+            <span class="sna-chip sna-chip-cost sna-hidden" data-sna-cost="${escapeHtml(cand.id)}"></span>
           </div>
         </div>
 
@@ -1967,6 +1977,7 @@ export function createArenaDrawerController({
         metaBadgesEl: article.querySelector('[data-sna-card-part="meta-badges"]'),
         timerEl: article.querySelector('[data-sna-timer]'),
         wcEl: article.querySelector('[data-sna-wordcount]'),
+        costEl: article.querySelector('[data-sna-cost]'),
         reasoningDetailsEl: article.querySelector('[data-sna-card-part="reasoning"]'),
         reasoningSummaryEl: article.querySelector('[data-sna-card-part="reasoning-summary"]'),
         reasoningTextEl: article.querySelector('[data-sna-card-part="reasoning-text"]'),
@@ -1984,6 +1995,7 @@ export function createArenaDrawerController({
           reviseSig: '',
           footerSig: '',
           lastWordCount: -1,
+          lastCostSig: '',
         },
       });
     }
@@ -2038,6 +2050,31 @@ export function createArenaDrawerController({
     const elapsedStr = `${(cand.elapsedMs / 1000).toFixed(1)}s`;
     if (ref.timerEl.textContent !== elapsedStr) {
       ref.timerEl.textContent = elapsedStr;
+    }
+
+    // Subtle per-card cost chip on completed/stopped Arena cards (respecting Blind Mode)
+    const showCostChip = Boolean(
+      !isBlindMasked &&
+        (cand.status === 'done' || cand.status === 'aborted') &&
+        cand.costInfo,
+    );
+    const costLabel = showCostChip ? formatCardCostChip(cand.costInfo) : '';
+    const costSig = showCostChip
+      ? `${costLabel}|${cand.costInfo.billingMode}|${cand.costInfo.promptTokens}|${cand.costInfo.completionTokens}`
+      : '';
+    if (ref.costEl && costSig !== cache.lastCostSig) {
+      cache.lastCostSig = costSig;
+      if (costLabel) {
+        ref.costEl.textContent = costLabel;
+        ref.costEl.className = `sna-chip sna-chip-cost ${
+          cand.costInfo.billingMode === 'sub' ? 'sna-chip-cost-sub' : 'sna-chip-cost-payg'
+        }`;
+        ref.costEl.title = `${formatCompactTokens(cand.costInfo.promptTokens)} in · ${formatCompactTokens(cand.costInfo.completionTokens)} out${cand.costInfo.isExactTokens ? ' (exact)' : ' (est)'}`;
+      } else {
+        ref.costEl.textContent = '';
+        ref.costEl.className = 'sna-chip sna-chip-cost sna-hidden';
+        ref.costEl.title = '';
+      }
     }
 
     const canPick = cand.status === 'done' && cand.content.trim().length > 0;

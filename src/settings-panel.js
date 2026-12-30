@@ -42,6 +42,7 @@ export function createSettingsUiController({
   onOpenRevise,
   onOpenStitch,
   onOpenGreetings = null,
+  onOpenUsage = null,
   onSelfUpdate,
   onHealPresetAutoGuard,
   doc = globalThis.document,
@@ -89,6 +90,7 @@ export function createSettingsUiController({
       else if (action === 'open-revise') onOpenRevise?.();
       else if (action === 'open-stitch') onOpenStitch?.();
       else if (action === 'open-greetings') onOpenGreetings?.();
+      else if (action === 'open-usage') onOpenUsage?.();
       else if (action === 'self-update') onSelfUpdate?.();
       else if (action === 'heal-preset-auto-guard') onHealPresetAutoGuard?.(true);
       else if (action === 'settings-add-same') {
@@ -279,6 +281,7 @@ export function createSettingsUiController({
         <button type="button" class="sna-btn sna-btn-ghost" data-sna-settings-action="open-revise">✏️ Revise Last</button>
         <button type="button" class="sna-btn sna-btn-ghost" data-sna-settings-action="open-stitch">🧬 Stitch Swipes</button>
         <button type="button" class="sna-btn sna-btn-ghost" data-sna-settings-action="open-greetings">📖 Scenes</button>
+        <button type="button" class="sna-btn sna-btn-ghost" data-sna-settings-action="open-usage">⚡ Usage &amp; Quota</button>
         <button type="button" class="sna-btn sna-btn-ghost" data-sna-settings-action="open-leaderboard">🏆 Leaderboard</button>
         <button type="button" class="sna-btn sna-btn-ghost" data-sna-settings-action="refresh-catalog">↻ Refresh</button>
       </div>
@@ -305,6 +308,10 @@ export function createSettingsUiController({
         <label class="sna-check-row">
           <input type="checkbox" data-sna-setting="showSteeringBar" ${settings.showSteeringBar ? 'checked' : ''} />
           <span>Show compact Composer Steering Bar (Note, Regen, Expand, Silent)</span>
+        </label>
+        <label class="sna-check-row">
+          <input type="checkbox" data-sna-setting="showUsagePill" ${settings.showUsagePill !== false ? 'checked' : ''} />
+          <span>Show compact ⚡ Usage &amp; Quota pill in Steering Bar</span>
         </label>
         <label class="sna-check-row">
           <input type="checkbox" data-sna-setting="armedArenaMode" ${settings.armedArenaMode ? 'checked' : ''} />
@@ -397,6 +404,11 @@ export function createSettingsUiController({
         comp: 'menu-item-greetings',
         label: '📖 Sequential Greetings / Scenes',
         handler: () => onOpenGreetings?.(),
+      },
+      {
+        comp: 'menu-item-usage',
+        label: '⚡ NanoGPT Usage & Quota',
+        handler: () => onOpenUsage?.(),
       },
     ];
 

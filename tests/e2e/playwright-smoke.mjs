@@ -565,6 +565,7 @@ function startMockServer() {
         repetition_penalty: body.repetition_penalty,
         reasoning_effort: body.reasoning_effort,
         nanogpt_payg_override: body.nanogpt_payg_override,
+        stream_options: body.stream_options,
         messages: body.messages || [],
         messagesCount: body.messages?.length || 0,
         startedAt,
@@ -662,6 +663,16 @@ function startMockServer() {
         res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: piece } }] })}\n\n`);
       }
       if (!res.writableEnded) {
+        res.write(
+          `data: ${JSON.stringify({
+            choices: [],
+            usage: {
+              prompt_tokens: 1200,
+              completion_tokens: 280,
+              total_tokens: 1480,
+            },
+          })}\n\n`,
+        );
         res.write('data: [DONE]\n\n');
         res.end();
       }
@@ -767,6 +778,56 @@ async function runSmokeTest() {
         status: 200,
         contentType: 'application/json',
         body: JSON.stringify(MOCK_DETAILED_CATALOG),
+      });
+    });
+    await page.route('https://nano-gpt.com/api/subscription/v1/usage', (route) => {
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          active: true,
+          state: 'active',
+          limits: {
+            tokens: 60000000,
+            weeklyInputTokens: 20000000,
+            dailyInputTokens: 5000000,
+            dailyImages: 100,
+          },
+          tokens: {
+            used: 11750000,
+            remaining: 48250000,
+            percentUsed: 0.195833,
+            resetAt: Date.now() + 10 * 24 * 60 * 60 * 1000,
+          },
+          weeklyInputTokens: {
+            used: 4200000,
+            remaining: 15800000,
+            percentUsed: 0.21,
+            resetAt: Date.now() + 3 * 24 * 60 * 60 * 1000,
+          },
+          dailyInputTokens: {
+            used: 600000,
+            remaining: 4400000,
+            percentUsed: 0.12,
+            resetAt: Date.now() + 8 * 60 * 60 * 1000,
+          },
+          dailyImages: {
+            used: 4,
+            remaining: 96,
+            percentUsed: 0.04,
+            resetAt: Date.now() + 8 * 60 * 60 * 1000,
+          },
+        }),
+      });
+    });
+    await page.route('https://nano-gpt.com/api/check-balance', (route) => {
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          usd_balance: '14.8025',
+          nano_balance: '1.5000',
+        }),
       });
     });
 
@@ -1413,7 +1474,7 @@ async function runSmokeTest() {
     await page.click('[data-sna-component="curator-modal"] button[data-sna-modal-action="self-update"]');
     await page.waitForFunction(() => {
       const t = document.querySelector('[data-sna-component="toast"]');
-      return t && t.textContent.includes('NanoArena v2.3.2 is already on the latest commit');
+      return t && t.textContent.includes('NanoArena v2.4.0 is already on the latest commit');
     });
     assert.equal(legacyCalls.updates.length, preUpdateCalls + 1, 'Expected /api/extensions/update called once');
 
@@ -2015,6 +2076,177 @@ async function runSmokeTest() {
       1,
       'Swiping ABOVE the NanoBar in #chat must still trigger SillyTavern message swipes normally',
     );
+
+    // 12i. v2.4.0 Compact NanoGPT Per-Reply Cost + Live 60M Sub Quota & USD Balance Tracker:
+    // 1) Verify ⚡ Usage pill is visible within the 390px phone viewport without horizontal scrolling
+    //    and already tracked prior Arena / Revise turns (plus stream_options.include_usage was sent!)
+    const usagePillPlacement = await page.evaluate(() => {
+      const usageEl = document.querySelector('[data-sna-role="steer-usage-pill"]');
+      const greetEl = document.querySelector('[data-sna-role="steer-greetings-pill"]');
+      const noteEl = document.querySelector('[data-sna-steer-action="toggle-note"]');
+      const ur = usageEl?.getBoundingClientRect();
+      const gr = greetEl?.getBoundingClientRect();
+      const nr = noteEl?.getBoundingClientRect();
+      return {
+        exists: Boolean(usageEl),
+        text: usageEl?.textContent || '',
+        ignoreAttr: usageEl?.getAttribute('data-swipe-ignore'),
+        left: ur?.left ?? -1,
+        right: ur?.right ?? 9999,
+        width: ur?.width ?? 0,
+        greetRight: gr?.right ?? 0,
+        noteLeft: nr?.left ?? 0,
+        viewportWidth: window.innerWidth,
+        summary: window.SillyTavernNanoArena.getUsageSummary(),
+      };
+    });
+    assert.equal(usagePillPlacement.exists, true, '⚡ Usage pill must be rendered in NanoBar');
+    assert.equal(usagePillPlacement.ignoreAttr, 'true', '⚡ Usage pill must inherit data-swipe-ignore=true');
+    assert.ok(
+      usagePillPlacement.width > 30 &&
+        usagePillPlacement.left >= 0 &&
+        usagePillPlacement.right <= usagePillPlacement.viewportWidth,
+      `⚡ Usage pill must be fully visible inside 390px viewport without scrolling, got left=${usagePillPlacement.left}, right=${usagePillPlacement.right}`,
+    );
+    assert.ok(
+      usagePillPlacement.left >= usagePillPlacement.greetRight - 1 &&
+        usagePillPlacement.right <= usagePillPlacement.noteLeft + 1,
+      '⚡ Usage pill must sit cleanly right after 📖 X/N and ahead of 🎬 Note',
+    );
+    assert.ok(
+      usagePillPlacement.summary.sessionTurns >= 1,
+      'Prior Arena/Revise turns must be tracked in usage summary',
+    );
+    assert.ok(
+      generationRequests.some((r) => r.stream_options?.include_usage === true),
+      'NanoGPT streaming requests must include stream_options: { include_usage: true }',
+    );
+
+    // 2) Verify non-blind Arena cards display subtle per-card cost chips ($0 Sub vs ~$ PAYG)
+    await page.evaluate(() => {
+      const st = window.SillyTavernNanoArena.getState();
+      st.settings.blindMode = false;
+      st.settings.samplerSpiceMode = 'off';
+      st.settings.arenaSlots = [
+        { id: 'cost-s1', modelId: 'deepseek/deepseek-v4-flash', presetName: null },
+        { id: 'cost-s2', modelId: 'anthropic/claude-sonnet-4', presetName: null },
+      ];
+    });
+    await page.evaluate(() => window.SillyTavernNanoArena.launchArena(null, { skipUserSubmit: true }));
+    await page.waitForSelector('[data-sna-component="arena-drawer"]:not(.sna-hidden)');
+    await page.waitForFunction(() => document.querySelectorAll('.sna-arena-card.sna-status-done').length === 2);
+
+    const cardCostChips = await page.evaluate(() =>
+      [...document.querySelectorAll('.sna-arena-card [data-sna-cost]')].map((el) => ({
+        text: el.textContent,
+        hidden: el.classList.contains('sna-hidden'),
+      })),
+    );
+    assert.equal(cardCostChips.length, 2);
+    assert.ok(cardCostChips.every((c) => !c.hidden), 'Non-blind finished Arena cards must display cost chips');
+    assert.ok(cardCostChips.some((c) => c.text === '$0 Sub'), `Expected Sub card chip '$0 Sub', got ${JSON.stringify(cardCostChips)}`);
+    assert.ok(cardCostChips.some((c) => c.text.startsWith('~$0.00')), `Expected PAYG card chip '~$0.00...', got ${JSON.stringify(cardCostChips)}`);
+    await page.click('button[data-sna-arena-action="discard"]');
+    await page.waitForSelector('[data-sna-component="arena-drawer"]', { state: 'hidden' });
+
+    // 3) Verify single-model reply tracking deduplicates MESSAGE_RECEIVED + CHARACTER_MESSAGE_RENDERED
+    const singleReplyCheck = await page.evaluate(async () => {
+      const beforeTurns = window.SillyTavernNanoArena.getUsageSummary().sessionTurns;
+      const ctx = window.SillyTavern.getContext();
+      window.__openaiMod.oai_settings.nanogpt_model = 'anthropic/claude-sonnet-4';
+      window.__openaiMod.oai_settings.nanogpt_payg_override = true;
+      const newMsg = {
+        name: 'Megumin',
+        is_user: false,
+        is_system: false,
+        send_date: '2026-12-30T16:15:00Z',
+        mes: 'A crisp single-model PAYG reply from Claude Sonnet 4.',
+        swipe_id: 0,
+        extra: { model: 'anthropic/claude-sonnet-4', token_count: 180 },
+      };
+      ctx.chat.push(newMsg);
+      const newIdx = ctx.chat.length - 1;
+      await ctx.eventSource.emit(ctx.eventTypes.MESSAGE_RECEIVED, newIdx);
+      await ctx.eventSource.emit(ctx.eventTypes.CHARACTER_MESSAGE_RENDERED, newIdx);
+      const after = window.SillyTavernNanoArena.getUsageSummary();
+      return {
+        beforeTurns,
+        afterTurns: after.sessionTurns,
+        lastKind: after.lastTurn?.kind,
+        lastBilled: after.lastTurn?.billedUsd,
+        pillText: document.querySelector('[data-sna-role="steer-usage-pill"]')?.textContent || '',
+      };
+    });
+    assert.equal(
+      singleReplyCheck.afterTurns,
+      singleReplyCheck.beforeTurns + 1,
+      'MESSAGE_RECEIVED + CHARACTER_MESSAGE_RENDERED on same reply must count as 1 turn, not 2',
+    );
+    assert.equal(singleReplyCheck.lastKind, 'chat');
+    assert.ok(singleReplyCheck.lastBilled > 0, 'PAYG single-model reply should compute positive billedUsd');
+    assert.ok(singleReplyCheck.pillText.includes('~$'), `Expected PAYG pill text, got: ${singleReplyCheck.pillText}`);
+
+    // 4) Open body-level [data-sna-component="usage-sheet"], verify z-index & Gboard focus via pressSequentially,
+    //    connect API key, verify localStorage-only isolation & live NanoBar pill update (48.3M + $14.80)!
+    await page.click('[data-sna-role="steer-usage-pill"]');
+    await page.waitForSelector('[data-sna-component="usage-sheet"]:not(.sna-hidden)');
+
+    const usageSheetMount = await page.evaluate(() => {
+      const sheet = document.querySelector('[data-sna-component="usage-sheet"]');
+      return {
+        parentTag: sheet?.parentElement?.tagName,
+        zIndex: Number(getComputedStyle(sheet).zIndex),
+        insideChat: Boolean(document.getElementById('chat')?.contains(sheet)),
+        insideSheld: Boolean(document.getElementById('sheld')?.contains(sheet)),
+      };
+    });
+    assert.equal(usageSheetMount.parentTag, 'BODY', 'usage-sheet must mount directly on document.body');
+    assert.ok(usageSheetMount.zIndex >= 30120, `Expected usage-sheet z-index >= 30120, got ${usageSheetMount.zIndex}`);
+    assert.equal(usageSheetMount.insideChat, false);
+    assert.equal(usageSheetMount.insideSheld, false);
+
+    const apiKeyInput = page.locator('[data-sna-role="usage-api-key-input"]');
+    await apiKeyInput.click();
+    await apiKeyInput.pressSequentially('sk-nanogpt-test-key-60m', { delay: 8 });
+    const keyFocusCheck = await page.evaluate(() => {
+      const inp = document.querySelector('[data-sna-role="usage-api-key-input"]');
+      return {
+        value: inp?.value || '',
+        focused: document.activeElement === inp,
+      };
+    });
+    assert.equal(keyFocusCheck.value, 'sk-nanogpt-test-key-60m', 'API key input must capture all sequential keystrokes');
+    assert.equal(keyFocusCheck.focused, true, 'API key input must retain Gboard focus while typing');
+
+    await page.click('[data-sna-role="usage-save-key-btn"]');
+    await page.waitForFunction(() => {
+      const pill = document.querySelector('[data-sna-role="steer-usage-pill"]');
+      return pill && pill.textContent.includes('48.3M') && pill.textContent.includes('$14.80');
+    });
+
+    const connectedUsageCheck = await page.evaluate(() => ({
+      pillText: document.querySelector('[data-sna-role="steer-usage-pill"]')?.textContent || '',
+      storedKey: localStorage.getItem('sna_nanogpt_usage_key_v1'),
+      settingsJson: JSON.stringify(window.SillyTavernNanoArena.getState().settings),
+      usdBalanceEl: document.querySelector('[data-sna-role="usage-usd-balance"]')?.textContent || '',
+      bucketCount: document.querySelectorAll('[data-sna-usage-bucket]').length,
+      detailsOpen: document.querySelector('[data-sna-role="usage-key-details"]')?.open,
+    }));
+    assert.ok(connectedUsageCheck.pillText.includes('48.3M'), `Expected 48.3M in pill, got ${connectedUsageCheck.pillText}`);
+    assert.ok(connectedUsageCheck.pillText.includes('$14.80'), `Expected $14.80 in pill, got ${connectedUsageCheck.pillText}`);
+    assert.equal(connectedUsageCheck.storedKey, 'sk-nanogpt-test-key-60m');
+    assert.equal(
+      connectedUsageCheck.settingsJson.includes('sk-nanogpt-test-key-60m'),
+      false,
+      'API key must NEVER leak into extension_settings',
+    );
+    assert.equal(connectedUsageCheck.usdBalanceEl, '$14.80');
+    assert.equal(connectedUsageCheck.bucketCount, 4, 'All 4 quota buckets should render inside usage-sheet');
+    assert.equal(connectedUsageCheck.detailsOpen, false, 'API key <details> should auto-collapse once connected');
+
+    // Escape closes usage-sheet via sharedOverlayDismiss
+    await page.keyboard.press('Escape');
+    await page.waitForSelector('[data-sna-component="usage-sheet"]', { state: 'hidden' });
 
     // 13. CRITICAL: Verify ZERO unauthorized custom elements were ever inserted inside #chat OR #sheld!
     const finalDomSafety = await page.evaluate(() => ({

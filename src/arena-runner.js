@@ -35,7 +35,10 @@ import {
   fetchWithWatchdog,
   readChatCompletionResponse,
 } from './sse-parser.js';
+import { calculateGenerationCost, messagesToText } from './usage-tracker.js';
 import { sharedWakeLock } from './wake-lock.js';
+
+let costAttemptSeq = 1;
 
 /**
  * Mapping from SillyTavern `chat_completion_source` to its corresponding
@@ -337,12 +340,16 @@ export async function buildModelGenerationRequest({
         // Ensure model & NanoGPT PAYG override are set accurately on the outbound payload
         generateData.model = modelId;
         generateData.chat_completion_source = source;
+        const effectiveStream = Boolean(params.stream ?? generateData.stream ?? true);
         if (source === 'nanogpt' && (tier === 'sub' || tier === 'payg')) {
           generateData.nanogpt_payg_override = tier === 'payg';
         }
+        if (source === 'nanogpt' && effectiveStream && !generateData.stream_options) {
+          generateData.stream_options = { include_usage: true };
+        }
         return {
           generateData,
-          stream: Boolean(params.stream ?? generateData.stream ?? true),
+          stream: effectiveStream,
           source,
         };
       }
@@ -389,6 +396,7 @@ export async function buildModelGenerationRequest({
             tier === 'sub' || tier === 'payg'
               ? tier === 'payg'
               : Boolean(cloned.nanogpt_payg_override),
+          ...(stream ? { stream_options: { include_usage: true } } : {}),
         }
       : {}),
   };
@@ -461,6 +469,7 @@ export async function buildSwipeCommitData({
       gen_finished: sendDate,
       extra: {
         api: source,
+        arena: true,
         model: cand.modelId,
         reasoning: cand.reasoning || '',
         arena_tier: cand.tier || 'unknown',
@@ -493,6 +502,7 @@ export async function buildSwipeCommitData({
     swipe_info: swipeInfo,
     extra: {
       api: source,
+      arena: true,
       model: winner.modelId,
       reasoning: winner.reasoning || '',
       arena_tier: winner.tier || 'unknown',
@@ -752,6 +762,7 @@ export async function executeArenaCandidateSlot({
   cand.startedAt = Date.now();
   cand.finishedAt = null;
   cand.elapsedMs = 0;
+  let lastCompiledPayload = null;
 
   try {
     const compiled = await compileSlotGenerationRequest({
@@ -831,6 +842,7 @@ export async function executeArenaCandidateSlot({
       baseSettings: compiled.slotSettings || baseOai,
       reasoningInfo: reasoningGuard.info,
     });
+    lastCompiledPayload = payload;
 
     // Keep displayed sampler badge/overrides strictly synchronized with post-guard wire payload!
     if (spiceResult.active && cand.samplerOverrides && typeof cand.samplerOverrides === 'object') {
@@ -896,12 +908,32 @@ export async function executeArenaCandidateSlot({
 
     cand.content = result.content;
     cand.reasoning = result.reasoning;
+    cand.usage = result.usage || null;
     cand.wordCount = countWords(result.content);
     cand.finishedAt = Date.now();
     cand.elapsedMs = cand.finishedAt - cand.startedAt;
     cand.partial = false;
     cand.partialNotice = '';
     cand.error = null;
+
+    const isPaygBilled =
+      source === 'nanogpt'
+        ? typeof payload?.nanogpt_payg_override === 'boolean'
+          ? payload.nanogpt_payg_override
+          : cand.tier === 'payg'
+        : true;
+    cand.costInfo = {
+      ...calculateGenerationCost({
+        modelId: cand.modelId,
+        catalogMap,
+        isPaygBilled,
+        usage: result.usage || null,
+        fallbackPromptText: messagesToText(payload?.messages || baselineMessages),
+        fallbackCompletionText: cand.content,
+        fallbackReasoningText: cand.reasoning,
+      }),
+      attemptId: `${cand.id}-${Date.now().toString(36)}-${costAttemptSeq++}`,
+    };
 
     if (!cand.content.trim()) {
       cand.status = 'error';
@@ -930,6 +962,24 @@ export async function executeArenaCandidateSlot({
         : classified.stalled
           ? 'Stream interrupted while screen was off — partial draft preserved.'
           : `Stream interrupted (${classified.title}) — partial draft preserved.`;
+      const isPaygBilled =
+        source === 'nanogpt'
+          ? typeof lastCompiledPayload?.nanogpt_payg_override === 'boolean'
+            ? lastCompiledPayload.nanogpt_payg_override
+            : cand.tier === 'payg'
+          : true;
+      cand.costInfo = {
+        ...calculateGenerationCost({
+          modelId: cand.modelId,
+          catalogMap,
+          isPaygBilled,
+          usage: cand.usage || null,
+          fallbackPromptText: messagesToText(lastCompiledPayload?.messages || baselineMessages),
+          fallbackCompletionText: cand.content,
+          fallbackReasoningText: cand.reasoning,
+        }),
+        attemptId: `${cand.id}-${Date.now().toString(36)}-${costAttemptSeq++}`,
+      };
     } else {
       cand.partial = false;
       cand.partialNotice = '';
@@ -938,7 +988,7 @@ export async function executeArenaCandidateSlot({
     }
   } finally {
     syncWakeLock();
-    onUpdate?.(runState, { immediate: true });
+    onUpdate?.(runState, { immediate: true, candidateFinished: cand });
   }
 }
 
@@ -1302,6 +1352,8 @@ export async function retryArenaCandidate({
   target.error = null;
   target.content = '';
   target.reasoning = '';
+  target.usage = null;
+  target.costInfo = null;
   target.wordCount = 0;
   target.missingPresetWarning = '';
   delete target.originalContent;
@@ -1506,6 +1558,8 @@ export async function launchParallelArenaRun({
       partialNotice: '',
       content: '',
       reasoning: '',
+      usage: null,
+      costInfo: null,
       wordCount: 0,
       startedAt: runStartedAt,
       finishedAt: null,

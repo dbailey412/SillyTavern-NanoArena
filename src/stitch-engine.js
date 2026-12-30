@@ -857,6 +857,7 @@ export async function commitArenaStitchedResult({
     gen_finished: nowIso,
     extra: {
       api: runState.source,
+      arena: true,
       model: 'stitched',
       stitched: true,
       donors: uniqueDonors,
@@ -878,6 +879,7 @@ export async function commitArenaStitchedResult({
     swipe_info: swipeInfo,
     extra: {
       api: runState.source,
+      arena: true,
       model: 'stitched',
       stitched: true,
       donors: uniqueDonors,

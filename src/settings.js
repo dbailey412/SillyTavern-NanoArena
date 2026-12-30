@@ -340,6 +340,10 @@ export function normalizeSettings(raw) {
       typeof src.presetAutoGuardPendingInstall === 'boolean'
         ? src.presetAutoGuardPendingInstall
         : DEFAULT_SETTINGS.presetAutoGuardPendingInstall,
+    showUsagePill:
+      typeof src.showUsagePill === 'boolean'
+        ? src.showUsagePill
+        : DEFAULT_SETTINGS.showUsagePill,
   };
 }
 

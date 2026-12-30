@@ -27,10 +27,13 @@ const swipeGuardedSendForms = new WeakSet();
 export function createSteeringBarController({
   getState,
   directorNoteStore,
+  getUsageSummary = null,
   onLaunchArenaRegen,
   onOpenRevise,
   onOpenStitch,
   onOpenGreetings = null,
+  onOpenUsage = null,
+  onHelperUsage = null,
   onToast,
   doc = globalThis.document,
 }) {
@@ -273,6 +276,13 @@ export function createSteeringBarController({
       const liveChatId = getState().context?.chatId ?? null;
       const sameChat =
         startChatId === null || liveChatId === null || String(startChatId) === String(liveChatId);
+      if (res?.costInfo) {
+        onHelperUsage?.({
+          helperAction: 'expand',
+          modelId: res.modelId,
+          costInfo: res.costInfo,
+        });
+      }
       if (sameChat && res.content && res.content.trim()) {
         receivedProse = true;
         textarea.value = res.content;
@@ -392,6 +402,11 @@ export function createSteeringBarController({
 
     if (action === 'open-greetings') {
       onOpenGreetings?.();
+      return;
+    }
+
+    if (action === 'open-usage') {
+      onOpenUsage?.();
     }
   }
 
@@ -416,6 +431,11 @@ export function createSteeringBarController({
       activeEl.matches?.('[data-sna-role="director-note-input"]')
     ) {
       updateNoteIndicator();
+      const usagePillEl = root.querySelector('[data-sna-role="steer-usage-pill"]');
+      if (usagePillEl && typeof getUsageSummary === 'function') {
+        const summary = getUsageSummary();
+        usagePillEl.textContent = summary?.pillLabel || '⚡ Usage';
+      }
       return;
     }
 
@@ -427,6 +447,15 @@ export function createSteeringBarController({
     const hasAssistant = Boolean(latestAssistant);
     const arenaCount = settings.arenaModels?.length || 0;
     const greetProgress = inspectChatGreetingProgress(context);
+    const showUsagePill = settings.showUsagePill !== false;
+    const usageSummary =
+      showUsagePill && typeof getUsageSummary === 'function' ? getUsageSummary() : null;
+    const usageLabel = usageSummary?.pillLabel || '⚡ Usage';
+    const usageHasLive = Boolean(
+      usageSummary?.account?.primaryQuota ||
+        (typeof usageSummary?.account?.usdBalance === 'number' &&
+          Number.isFinite(usageSummary.account.usdBalance)),
+    );
 
     root.innerHTML = `
       <div class="sna-steer-row" role="toolbar" aria-label="NanoArena Composer Steering">
@@ -439,6 +468,18 @@ export function createSteeringBarController({
                 data-sna-role="steer-greetings-pill"
                 title="Play sequential alternate greetings with continuous memory (${greetProgress.playedCount}/${greetProgress.totalCount} played)"
               >📖 ${greetProgress.playedCount}/${greetProgress.totalCount}</button>`
+            : ''
+        }
+
+        ${
+          showUsagePill
+            ? `<button
+                type="button"
+                class="sna-steer-pill sna-steer-pill-usage ${usageHasLive ? 'sna-steer-pill-usage-live' : ''}"
+                data-sna-steer-action="open-usage"
+                data-sna-role="steer-usage-pill"
+                title="NanoGPT per-reply cost, 60M Subscription quota &amp; USD balance"
+              >${escapeHtml(usageLabel)}</button>`
             : ''
         }
 

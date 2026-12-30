@@ -4,22 +4,85 @@
  * `reasoning` fields, non-streaming JSON responses, and helpful NanoGPT upstream error hints.
  */
 
+function toFiniteNonNegNumber(val) {
+  if (typeof val === 'number' && Number.isFinite(val) && val >= 0) return val;
+  if (typeof val === 'string' && val.trim() !== '') {
+    const parsed = Number(val.trim());
+    if (Number.isFinite(parsed) && parsed >= 0) return parsed;
+  }
+  return null;
+}
+
+/**
+ * Normalize an OpenAI / NanoGPT `usage` payload from SSE or non-streaming JSON responses.
+ */
+export function extractUsageFromObject(rawUsage) {
+  if (!rawUsage || typeof rawUsage !== 'object') return null;
+
+  const promptRaw = toFiniteNonNegNumber(rawUsage.prompt_tokens ?? rawUsage.input_tokens);
+  const completionRaw = toFiniteNonNegNumber(
+    rawUsage.completion_tokens ?? rawUsage.output_tokens,
+  );
+  const reasoningRaw = toFiniteNonNegNumber(
+    rawUsage.reasoning_tokens ?? rawUsage.completion_tokens_details?.reasoning_tokens,
+  );
+  const cachedRaw = toFiniteNonNegNumber(
+    rawUsage.prompt_tokens_details?.cached_tokens ??
+      rawUsage.cached_tokens ??
+      rawUsage.cache_read_input_tokens,
+  );
+  const totalRaw = toFiniteNonNegNumber(rawUsage.total_tokens);
+  const costRaw = toFiniteNonNegNumber(rawUsage.cost);
+
+  if (
+    promptRaw === null &&
+    completionRaw === null &&
+    reasoningRaw === null &&
+    cachedRaw === null &&
+    totalRaw === null &&
+    costRaw === null
+  ) {
+    return null;
+  }
+
+  const promptTokens = promptRaw ?? 0;
+  const completionTokens = completionRaw ?? 0;
+  const reasoningTokens = reasoningRaw ?? 0;
+  const cachedTokens = cachedRaw ?? 0;
+  const totalTokens = totalRaw ?? promptTokens + completionTokens;
+
+  return {
+    promptTokens,
+    completionTokens,
+    reasoningTokens,
+    cachedTokens,
+    totalTokens,
+    rawCost: costRaw,
+  };
+}
+
 export function extractDeltaFromChunk(obj) {
-  if (!obj || typeof obj !== 'object') return { content: '', reasoning: '', error: null };
+  if (!obj || typeof obj !== 'object') {
+    return { content: '', reasoning: '', usage: null, error: null };
+  }
 
   if (obj.error) {
     const msg =
       typeof obj.error === 'string'
         ? obj.error
         : obj.error.message || JSON.stringify(obj.error);
-    return { content: '', reasoning: '', error: msg };
+    return { content: '', reasoning: '', usage: null, error: msg };
   }
+
+  const usage = extractUsageFromObject(obj.usage);
 
   const choice = Array.isArray(obj.choices) ? obj.choices[0] : null;
   if (!choice) {
-    // Handle some proxy/Anthropic-style streaming envelopes if ever encountered
-    if (typeof obj.content === 'string') return { content: obj.content, reasoning: '', error: null };
-    return { content: '', reasoning: '', error: null };
+    // Handle proxy/Anthropic-style streaming envelopes AND final usage-only SSE chunks (`choices: []`)
+    if (typeof obj.content === 'string') {
+      return { content: obj.content, reasoning: '', usage, error: null };
+    }
+    return { content: '', reasoning: '', usage, error: null };
   }
 
   const delta = choice.delta || choice.message || {};
@@ -43,13 +106,14 @@ export function extractDeltaFromChunk(obj) {
     reasoning = delta.thinking;
   }
 
-  return { content, reasoning, error: null };
+  return { content, reasoning, usage, error: null };
 }
 
 export function createSseParser({ onDelta, onDone, onError } = {}) {
   let buffer = '';
   let content = '';
   let reasoning = '';
+  let usage = null;
   let finished = false;
 
   function processEventBlock(rawBlock) {
@@ -67,7 +131,7 @@ export function createSseParser({ onDelta, onDone, onError } = {}) {
     if (!payload) return;
     if (payload === '[DONE]') {
       finished = true;
-      onDone?.({ content, reasoning });
+      onDone?.({ content, reasoning, usage });
       return;
     }
 
@@ -83,6 +147,9 @@ export function createSseParser({ onDelta, onDone, onError } = {}) {
       onError?.(new Error(delta.error));
       return;
     }
+    if (delta.usage) {
+      usage = delta.usage;
+    }
     if (delta.content || delta.reasoning) {
       content += delta.content;
       reasoning += delta.reasoning;
@@ -91,6 +158,7 @@ export function createSseParser({ onDelta, onDone, onError } = {}) {
         deltaReasoning: delta.reasoning,
         content,
         reasoning,
+        usage,
       });
     }
   }
@@ -117,13 +185,13 @@ export function createSseParser({ onDelta, onDone, onError } = {}) {
       }
       if (!finished) {
         finished = true;
-        onDone?.({ content, reasoning });
+        onDone?.({ content, reasoning, usage });
       }
-      return { content, reasoning };
+      return { content, reasoning, usage };
     },
 
     getResult() {
-      return { content, reasoning };
+      return { content, reasoning, usage };
     },
   };
 }
@@ -136,6 +204,7 @@ export function parseNonStreamingJson(json) {
   return {
     content: delta.content,
     reasoning: delta.reasoning,
+    usage: delta.usage,
   };
 }
 
@@ -425,6 +494,7 @@ export async function readChatCompletionResponse(
         deltaReasoning: result.reasoning,
         content: result.content,
         reasoning: result.reasoning,
+        usage: result.usage,
       });
     }
     return result;
@@ -495,6 +565,7 @@ export async function readChatCompletionResponse(
         deltaReasoning: result.reasoning,
         content: result.content,
         reasoning: result.reasoning,
+        usage: result.usage,
       });
     }
     return result;

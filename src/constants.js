@@ -1,13 +1,17 @@
 export const EXTENSION_NAME = 'nano_arena';
 export const EXTENSION_DISPLAY_NAME = 'NanoGPT Curator & Arena';
-export const EXTENSION_VERSION = '2.3.2';
+export const EXTENSION_VERSION = '2.4.0';
 
 export const NANOGPT_SUB_URL = 'https://nano-gpt.com/api/subscription/v1/models';
 export const NANOGPT_DETAILED_URL = 'https://nano-gpt.com/api/v1/models?detailed=true';
+export const NANOGPT_SUB_USAGE_URL = 'https://nano-gpt.com/api/subscription/v1/usage';
+export const NANOGPT_SUB_USAGE_FALLBACK_URL = 'https://nano-gpt.com/api/management/v1/subscription/usage';
+export const NANOGPT_CHECK_BALANCE_URL = 'https://nano-gpt.com/api/check-balance';
 
 export const CATALOG_CACHE_KEY = 'sna_nanogpt_catalog_v1';
 export const CATALOG_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
 export const ARENA_RECOVERY_STORAGE_KEY = 'sna_arena_recovery_v1';
+export const USAGE_API_KEY_STORAGE_KEY = 'sna_nanogpt_usage_key_v1';
 
 export const MIN_ARENA_MODELS = 2;
 export const MAX_ARENA_MODELS = 4;
@@ -63,6 +67,8 @@ export const DEFAULT_SETTINGS = Object.freeze({
   autoHealPresetAutoGuard: true,
   presetAutoGuardGitHealed: false,
   presetAutoGuardPendingInstall: false,
+  // v2.4.0 additions
+  showUsagePill: true,
 });
 
 export const CANDIDATE_LETTERS = ['A', 'B', 'C', 'D'];

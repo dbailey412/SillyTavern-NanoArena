@@ -88,6 +88,8 @@ export function serializeArenaRun(runState) {
       partialNotice: c.partialNotice || '',
       content: String(c.content || ''),
       reasoning: String(c.reasoning || ''),
+      usage: c.usage && typeof c.usage === 'object' ? { ...c.usage } : null,
+      costInfo: c.costInfo && typeof c.costInfo === 'object' ? { ...c.costInfo } : null,
       wordCount: Number(c.wordCount) || 0,
       startedAt: Number(c.startedAt) || Date.now(),
       finishedAt: Number.isFinite(c.finishedAt) ? c.finishedAt : null,
