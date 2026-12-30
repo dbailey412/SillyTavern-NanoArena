@@ -26,6 +26,11 @@ function formatTurnKindBadge(turn) {
   if (turn.kind === 'arena') {
     return `⚔️ Arena (${turn.candidateCount || turn.models?.length || 2})`;
   }
+  if (turn.kind === 'image') {
+    return turn.isArena
+      ? `🎨 Image Arena (${turn.imageCount || turn.models?.length || 2})`
+      : '🎨 Image';
+  }
   if (turn.kind === 'helper') {
     return turn.helperAction === 'expand' ? '✍️ Expand' : '✏️ Revise';
   }
@@ -318,7 +323,9 @@ export function createUsageSheetController({
     const last = summary.lastTurn;
     const lastCostText = last ? formatPillTurnCost(last, { standalone: true }) : '—';
     const lastTokensText = last
-      ? `${formatCompactTokens(last.promptTokens)} in · ${formatCompactTokens(last.completionTokens)} out${last.isExactTokens ? ' (exact)' : ' (est)'}`
+      ? last.kind === 'image'
+        ? `${last.imageCount || 1} image${(last.imageCount || 1) === 1 ? '' : 's'} generated`
+        : `${formatCompactTokens(last.promptTokens)} in · ${formatCompactTokens(last.completionTokens)} out${last.isExactTokens ? ' (exact)' : ' (est)'}`
       : 'No replies tracked yet this session';
     const lastSavedText =
       last && last.subSavedUsd > 0
@@ -345,7 +352,11 @@ export function createUsageSheetController({
                     <div class="sna-usage-turn-left">
                       <span class="sna-usage-turn-kind">${escapeHtml(formatTurnKindBadge(t))}</span>
                       <span class="sna-usage-turn-models">${escapeHtml(formatTurnModels(t))}</span>
-                      <span class="sna-muted">${escapeHtml(formatCompactTokens(t.promptTokens))} in · ${escapeHtml(formatCompactTokens(t.completionTokens))} out${escapeHtml(savedNote)}</span>
+                      <span class="sna-muted">${
+                        t.kind === 'image'
+                          ? escapeHtml(`${t.imageCount || 1} image${(t.imageCount || 1) === 1 ? '' : 's'}${savedNote}`)
+                          : `${escapeHtml(formatCompactTokens(t.promptTokens))} in · ${escapeHtml(formatCompactTokens(t.completionTokens))} out${escapeHtml(savedNote)}`
+                      }</span>
                     </div>
                     <span class="sna-badge ${badgeClass}">${escapeHtml(costBadge)}</span>
                   </div>

@@ -1,4 +1,5 @@
 import {
+  DEFAULT_IMAGE_STUDIO_SETTINGS,
   DEFAULT_PRESETS,
   DEFAULT_SETTINGS,
   EXTENSION_NAME,
@@ -244,6 +245,63 @@ function normalizeComboLeaderboard(raw) {
   return out;
 }
 
+const VALID_IMAGE_ORIENTATIONS = new Set(['portrait', 'square', 'landscape']);
+const VALID_IMAGE_STYLE_PRESETS = new Set([
+  'match_card',
+  'anime',
+  'semi_real',
+  'photoreal',
+  'cinematic',
+  'dark_fantasy',
+]);
+
+export function normalizeImageStudioSettings(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const mode = src.mode === 'arena' ? 'arena' : DEFAULT_IMAGE_STUDIO_SETTINGS.mode;
+  const activeModelId =
+    typeof src.activeModelId === 'string' && src.activeModelId.trim()
+      ? src.activeModelId.trim()
+      : DEFAULT_IMAGE_STUDIO_SETTINGS.activeModelId;
+
+  const arenaModelIds = Array.isArray(src.arenaModelIds)
+    ? uniqueStrings(src.arenaModelIds).slice(0, MAX_ARENA_MODELS)
+    : [...DEFAULT_IMAGE_STUDIO_SETTINGS.arenaModelIds];
+
+  const preferredOrientation = VALID_IMAGE_ORIENTATIONS.has(src.preferredOrientation)
+    ? src.preferredOrientation
+    : DEFAULT_IMAGE_STUDIO_SETTINGS.preferredOrientation;
+
+  const selectedResolutions = {};
+  if (src.selectedResolutions && typeof src.selectedResolutions === 'object') {
+    for (const [k, v] of Object.entries(src.selectedResolutions)) {
+      if (typeof k === 'string' && k.trim() && typeof v === 'string' && v.trim()) {
+        selectedResolutions[k.trim()] = v.trim();
+      }
+    }
+  }
+
+  const stylePreset = VALID_IMAGE_STYLE_PRESETS.has(src.stylePreset)
+    ? src.stylePreset
+    : DEFAULT_IMAGE_STUDIO_SETTINGS.stylePreset;
+
+  return {
+    mode,
+    activeModelId,
+    arenaModelIds,
+    preferredOrientation,
+    selectedResolutions,
+    stylePreset,
+    useCardArtReference:
+      typeof src.useCardArtReference === 'boolean'
+        ? src.useCardArtReference
+        : DEFAULT_IMAGE_STUDIO_SETTINGS.useCardArtReference,
+    autoAttachSingle:
+      typeof src.autoAttachSingle === 'boolean'
+        ? src.autoAttachSingle
+        : DEFAULT_IMAGE_STUDIO_SETTINGS.autoAttachSingle,
+  };
+}
+
 export function normalizeSettings(raw) {
   const src = raw && typeof raw === 'object' ? raw : {};
   const sf = src.smartFilters && typeof src.smartFilters === 'object' ? src.smartFilters : {};
@@ -344,6 +402,15 @@ export function normalizeSettings(raw) {
       typeof src.showUsagePill === 'boolean'
         ? src.showUsagePill
         : DEFAULT_SETTINGS.showUsagePill,
+    showSilentSendPill:
+      typeof src.showSilentSendPill === 'boolean'
+        ? src.showSilentSendPill
+        : DEFAULT_SETTINGS.showSilentSendPill,
+    showImagePill:
+      typeof src.showImagePill === 'boolean'
+        ? src.showImagePill
+        : DEFAULT_SETTINGS.showImagePill,
+    imageStudio: normalizeImageStudioSettings(src.imageStudio),
   };
 }
 

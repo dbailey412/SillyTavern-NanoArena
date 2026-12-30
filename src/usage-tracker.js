@@ -851,6 +851,58 @@ export function createUsageTracker({
   }
 
   /**
+   * Record a 1-Model or 2–4 Model Image Studio / Image Arena generation turn (`kind: 'image'`).
+   */
+  function recordImageGeneration({
+    models = [],
+    imageCount = 1,
+    billedUsd = 0,
+    paygEquivalentUsd = 0,
+    subSavedUsd = 0,
+    isArena = false,
+    timestamp = nowFn(),
+  } = {}) {
+    const cleanModels = (Array.isArray(models) ? models : [models])
+      .map((m) => String(m || '').trim())
+      .filter(Boolean);
+    const count = Math.max(1, Number(imageCount) || cleanModels.length || 1);
+    const billed = Math.max(0, Number(billedUsd) || 0);
+    const paygEq = Math.max(0, Number(paygEquivalentUsd) || billed);
+    const saved = Math.max(0, Number(subSavedUsd) || (billed === 0 ? paygEq : 0));
+
+    const turn = {
+      kind: 'image',
+      isArena: Boolean(isArena),
+      imageCount: count,
+      candidateCount: count,
+      modelId: cleanModels[0] || '',
+      modelName:
+        cleanModels.length === 1
+          ? cleanModels[0]
+          : cleanModels.length > 1
+            ? `${cleanModels.length} models`
+            : 'Image Model',
+      billingMode: billed > 0 ? 'payg' : 'sub',
+      billedUsd: billed,
+      paygEquivalentUsd: paygEq,
+      subSavedUsd: saved,
+      promptTokens: 0,
+      completionTokens: 0,
+      isExactTokens: true,
+      isExactCost: true,
+      models: cleanModels,
+      timestamp,
+    };
+
+    sessionTurns += 1;
+    sessionBilledUsd += turn.billedUsd;
+    sessionSubSavedUsd += turn.subSavedUsd;
+    pushRecentTurn(turn);
+    notify();
+    return turn;
+  }
+
+  /**
    * Track a single-model chat reply from SillyTavern's `MESSAGE_RECEIVED` /
    * `CHARACTER_MESSAGE_RENDERED` events with strict deduplication and skips for
    * `greeting_chapter`, `arena`, `stitched`, and `revision_feedback` commits.
@@ -1127,6 +1179,7 @@ export function createUsageTracker({
     clearApiKey,
     recordArenaRun,
     recordHelperGeneration,
+    recordImageGeneration,
     recordSingleModelChatMessage,
     finalizeOpenArenaTurn,
     seedExistingChatMessages,

@@ -3,7 +3,6 @@ import { MIN_ARENA_MODELS } from './constants.js';
 import { createDirectorNoteStore, injectDirectorNoteIntoMessages } from './director-note.js';
 import { runExpandOutline } from './revise-runner.js';
 import { inspectChatGreetingProgress } from './sequential-greetings.js';
-import { saveExtensionSettings } from './settings.js';
 import { findLatestAssistantMessage } from './stitch-engine.js';
 
 export { createDirectorNoteStore, injectDirectorNoteIntoMessages };
@@ -16,7 +15,6 @@ function escapeHtml(str) {
     .replace(/"/g, '&quot;');
 }
 
-const POV_CYCLE = ['1st', '2nd', '3rd'];
 const STEER_DRAG_THRESHOLD_PX = 8;
 const swipeGuardedSendForms = new WeakSet();
 
@@ -28,11 +26,13 @@ export function createSteeringBarController({
   getState,
   directorNoteStore,
   getUsageSummary = null,
+  isAutoImageEnabled = null,
   onLaunchArenaRegen,
   onOpenRevise,
   onOpenStitch,
   onOpenGreetings = null,
   onOpenUsage = null,
+  onOpenImage = null,
   onHelperUsage = null,
   onToast,
   doc = globalThis.document,
@@ -355,14 +355,6 @@ export function createSteeringBarController({
       return;
     }
 
-    if (action === 'cycle-pov') {
-      const idx = POV_CYCLE.indexOf(settings.expandPov || '1st');
-      settings.expandPov = POV_CYCLE[(idx + 1) % POV_CYCLE.length];
-      saveExtensionSettings(context);
-      render();
-      return;
-    }
-
     if (action === 'expand') {
       await runExpand();
       return;
@@ -407,6 +399,11 @@ export function createSteeringBarController({
 
     if (action === 'open-usage') {
       onOpenUsage?.();
+      return;
+    }
+
+    if (action === 'open-image') {
+      onOpenImage?.();
     }
   }
 
@@ -436,18 +433,26 @@ export function createSteeringBarController({
         const summary = getUsageSummary();
         usagePillEl.textContent = summary?.pillLabel || '⚡ Usage';
       }
+      const imgPillEl = root.querySelector('[data-sna-role="steer-image-pill"]');
+      if (imgPillEl) {
+        const autoOn = typeof isAutoImageEnabled === 'function' && Boolean(isAutoImageEnabled());
+        imgPillEl.textContent = autoOn ? '🎨 Auto ●' : '🎨 Img';
+        imgPillEl.classList.toggle('sna-steer-pill-image-auto', autoOn);
+      }
       return;
     }
 
     const noteVal = directorNoteStore.get();
     const hasNote = directorNoteStore.hasNote();
-    const pov = settings.expandPov || '1st';
     const latestAssistant = findLatestAssistantMessage(context?.chat, { minSwipes: 1 });
     const hasMultiSwipe = Boolean(latestAssistant && latestAssistant.swipeCount >= 2);
     const hasAssistant = Boolean(latestAssistant);
     const arenaCount = settings.arenaModels?.length || 0;
     const greetProgress = inspectChatGreetingProgress(context);
     const showUsagePill = settings.showUsagePill !== false;
+    const showImagePill = settings.showImagePill !== false;
+    const showSilentSendPill = settings.showSilentSendPill === true;
+    const autoImgOn = typeof isAutoImageEnabled === 'function' && Boolean(isAutoImageEnabled());
     const usageSummary =
       showUsagePill && typeof getUsageSummary === 'function' ? getUsageSummary() : null;
     const usageLabel = usageSummary?.pillLabel || '⚡ Usage';
@@ -483,6 +488,18 @@ export function createSteeringBarController({
             : ''
         }
 
+        ${
+          showImagePill
+            ? `<button
+                type="button"
+                class="sna-steer-pill sna-steer-pill-image ${autoImgOn ? 'sna-steer-pill-image-auto' : ''}"
+                data-sna-steer-action="open-image"
+                data-sna-role="steer-image-pill"
+                title="${autoImgOn ? 'NanoGPT Image Studio & Arena (Auto-Illustrate ON)' : 'Open NanoGPT Image Studio & 2–4 Model Image Arena'}"
+              >${autoImgOn ? '🎨 Auto ●' : '🎨 Img'}</button>`
+            : ''
+        }
+
         <button
           type="button"
           class="sna-steer-pill ${hasNote || noteDrawerOpen ? 'sna-steer-pill-active' : ''}"
@@ -508,13 +525,6 @@ export function createSteeringBarController({
           title="Expand shorthand outline in composer (or generate next user beat)"
         >${isExpanding ? '■ Stop' : '✍️ Expand'}</button>
 
-        <button
-          type="button"
-          class="sna-steer-pill sna-steer-pill-compact"
-          data-sna-steer-action="cycle-pov"
-          title="Cycle Expand Outline POV (1st / 2nd / 3rd person)"
-        >${escapeHtml(pov)}</button>
-
         ${
           savedOutlineForRestore !== null && !isExpanding
             ? `<button
@@ -526,12 +536,16 @@ export function createSteeringBarController({
             : ''
         }
 
-        <button
-          type="button"
-          class="sna-steer-pill"
-          data-sna-steer-action="silent-send"
-          title="Send user message silently without triggering AI generation"
-        >✈️ Silent</button>
+        ${
+          showSilentSendPill
+            ? `<button
+                type="button"
+                class="sna-steer-pill"
+                data-sna-steer-action="silent-send"
+                title="Send user message silently without triggering AI generation"
+              >✈️ Silent</button>`
+            : ''
+        }
 
         <button
           type="button"

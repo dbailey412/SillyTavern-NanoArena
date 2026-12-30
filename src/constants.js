@@ -1,15 +1,22 @@
 export const EXTENSION_NAME = 'nano_arena';
 export const EXTENSION_DISPLAY_NAME = 'NanoGPT Curator & Arena';
-export const EXTENSION_VERSION = '2.4.1';
+export const EXTENSION_VERSION = '2.5.0';
 
 export const NANOGPT_SUB_URL = 'https://nano-gpt.com/api/subscription/v1/models';
 export const NANOGPT_DETAILED_URL = 'https://nano-gpt.com/api/v1/models?detailed=true';
+export const NANOGPT_SUB_IMAGE_URL = 'https://nano-gpt.com/api/subscription/v1/image-models';
+export const NANOGPT_IMAGE_MODELS_URL = 'https://nano-gpt.com/api/v1/images/models';
+export const NANOGPT_DIRECT_IMAGES_URL = 'https://nano-gpt.com/api/v1/images';
+export const NANOGPT_OPENAI_IMAGES_URL = 'https://nano-gpt.com/api/v1/images/generations';
 export const NANOGPT_SUB_USAGE_URL = 'https://nano-gpt.com/api/subscription/v1/usage';
 export const NANOGPT_SUB_USAGE_FALLBACK_URL = 'https://nano-gpt.com/api/management/v1/subscription/usage';
 export const NANOGPT_CHECK_BALANCE_URL = 'https://nano-gpt.com/api/check-balance';
 
 export const CATALOG_CACHE_KEY = 'sna_nanogpt_catalog_v1';
 export const CATALOG_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours
+export const IMAGE_CATALOG_CACHE_KEY = 'sna_nanogpt_image_catalog_v1';
+export const IMAGE_FILTER_HITS_KEY = 'sna_image_filter_hits_v1';
+export const CARD_VISUAL_SHEETS_KEY = 'sna_card_visual_sheets_v1';
 export const ARENA_RECOVERY_STORAGE_KEY = 'sna_arena_recovery_v1';
 export const USAGE_API_KEY_STORAGE_KEY = 'sna_nanogpt_usage_key_v1';
 
@@ -32,6 +39,24 @@ export const DEFAULT_PRESETS = [
 ];
 
 export const DEFAULT_REVISE_HELPER_MODEL_ID = 'z-ai/glm-5.3-flash-uncensored';
+
+export const DEFAULT_IMAGE_SUB_PACK = Object.freeze([
+  'z-image-turbo',
+  'chroma',
+  'hidream',
+  'qwen-image',
+]);
+
+export const DEFAULT_IMAGE_STUDIO_SETTINGS = Object.freeze({
+  mode: 'single', // 'single' | 'arena'
+  activeModelId: 'z-image-turbo',
+  arenaModelIds: ['z-image-turbo', 'chroma', 'hidream', 'qwen-image'],
+  preferredOrientation: 'portrait', // 'portrait' | 'square' | 'landscape'
+  selectedResolutions: {}, // { [modelId]: wireValue }
+  stylePreset: 'match_card', // 'match_card' | 'anime' | 'semi_real' | 'photoreal' | 'cinematic' | 'dark_fantasy'
+  useCardArtReference: true,
+  autoAttachSingle: true,
+});
 
 export const DEFAULT_SETTINGS = Object.freeze({
   activeTierFilter: 'all', // 'all' | 'sub' | 'payg' | 'favorites'
@@ -69,6 +94,19 @@ export const DEFAULT_SETTINGS = Object.freeze({
   presetAutoGuardPendingInstall: false,
   // v2.4.0 additions
   showUsagePill: true,
+  // v2.5.0 additions
+  showSilentSendPill: false,
+  showImagePill: true,
+  imageStudio: {
+    mode: 'single',
+    activeModelId: 'z-image-turbo',
+    arenaModelIds: ['z-image-turbo', 'chroma', 'hidream', 'qwen-image'],
+    preferredOrientation: 'portrait',
+    selectedResolutions: {},
+    stylePreset: 'match_card',
+    useCardArtReference: true,
+    autoAttachSingle: true,
+  },
 });
 
 export const CANDIDATE_LETTERS = ['A', 'B', 'C', 'D'];

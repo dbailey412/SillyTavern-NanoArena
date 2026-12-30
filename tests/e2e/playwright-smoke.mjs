@@ -68,7 +68,8 @@ const MOCK_DETAILED_CATALOG = {
       name: 'DeepSeek V4 Pro',
       context_length: 262144,
       pricing: { prompt: 0.25, completion: 0.9, currency: 'USD', unit: 'per_million_tokens' },
-      capabilities: { reasoning: true, vision: false },
+      capabilities: { reasoning: true, vision: true },
+      architecture: { input_modalities: ['text', 'image'], output_modalities: ['text'] },
       supported_parameters: ['temperature', 'top_p', 'min_p', 'presence_penalty', 'frequency_penalty', 'repetition_penalty'],
       sampling_parameters: {
         status: 'declared',
@@ -109,6 +110,129 @@ const MOCK_DETAILED_CATALOG = {
       pricing: { prompt: 0.2, completion: 0.8, currency: 'USD', unit: 'per_million_tokens' },
       capabilities: { reasoning: false, vision: false },
       subscription: { included: false },
+    },
+  ],
+};
+
+const TINY_PNG_B64 =
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+const TINY_PNG_BUF = Buffer.from(TINY_PNG_B64, 'base64');
+
+const MOCK_SUB_IMAGE_CATALOG = {
+  object: 'list',
+  data: [
+    {
+      id: 'z-image-turbo',
+      name: 'Z Image Turbo',
+      owned_by: 'alibaba',
+      architecture: { modality: 'text->image', input_modalities: ['text'], output_modalities: ['image'] },
+      capabilities: { image_generation: true, image_to_image: false, nsfw: false },
+      pricing: {
+        per_image: {
+          '512*512': 0.0119,
+          '1024*1024': 0.0119,
+          '720*1280': 0.0119,
+          '1024*1536': 0.0119,
+          '1536*1024': 0.0119,
+        },
+      },
+      supported_parameters: {
+        max_prompt_characters: 1200,
+        resolutions: ['512*512', '1024*1024', '720*1280', '1024*1536', '1536*1024'],
+      },
+      tags: ['text-to-image'],
+    },
+    {
+      id: 'chroma',
+      name: 'Chroma',
+      owned_by: 'lodestones',
+      description: 'Uncensored text-to-image model.',
+      architecture: { modality: 'text->image', input_modalities: ['text'], output_modalities: ['image'] },
+      capabilities: { image_generation: true, image_to_image: false, nsfw: false },
+      pricing: {
+        per_image: {
+          '1024x1024': 0.0255,
+          '768x1024': 0.0255,
+          '1024x1536': 0.0255,
+          '1536x1024': 0.0255,
+        },
+      },
+      supported_parameters: {
+        max_prompt_characters: null,
+        resolutions: ['1024x1024', '768x1024', '1024x1536', '1536x1024'],
+      },
+    },
+    {
+      id: 'hidream',
+      name: 'Hidream',
+      owned_by: 'hidream',
+      architecture: { modality: 'text->image', input_modalities: ['text'], output_modalities: ['image'] },
+      capabilities: { image_generation: true, image_to_image: false, nsfw: false },
+      pricing: {
+        per_image: {
+          '1024x1024': 0.0153,
+          '832x1248': 0.0153,
+          '1248x832': 0.0153,
+        },
+      },
+      supported_parameters: {
+        max_prompt_characters: 3000,
+        resolutions: ['1024x1024', '832x1248', '1248x832'],
+      },
+    },
+    {
+      id: 'qwen-image',
+      name: 'Qwen Image',
+      owned_by: 'qwen',
+      architecture: { modality: 'text+image->image', input_modalities: ['text', 'image'], output_modalities: ['image'] },
+      capabilities: { image_generation: true, image_to_image: true, nsfw: false },
+      pricing: {
+        per_image: {
+          auto: 0.02,
+          '1024x1024': 0.02,
+          '768x1024': 0.02,
+          '1024x768': 0.02,
+        },
+      },
+      supported_parameters: {
+        max_prompt_characters: 3000,
+        resolutions: ['auto', '1024x1024', '768x1024', '1024x768'],
+        max_input_images: 3,
+      },
+    },
+  ],
+};
+
+const MOCK_ALL_IMAGE_CATALOG = {
+  object: 'list',
+  data: [
+    ...MOCK_SUB_IMAGE_CATALOG.data,
+    {
+      id: 'bria/upscale-exact',
+      name: 'Bria Upscale Exact',
+      owned_by: 'bria',
+      architecture: { modality: 'image->image', input_modalities: ['image'], output_modalities: ['image'] },
+      tags: ['image-to-image', 'upscale'],
+      supported_parameters: { prompt_length: { status: 'not_applicable' }, resolutions: ['scale'] },
+    },
+    {
+      id: 'wavespeed-ai/flux-pulid',
+      name: 'Flux PuLID',
+      owned_by: 'wavespeed',
+      architecture: { modality: 'text+image->image', input_modalities: ['text', 'image'], output_modalities: ['image'] },
+      capabilities: { image_generation: true, image_to_image: true, nsfw: false },
+      pricing: { per_image: { '1024*1024': 0.03 } },
+      supported_parameters: { resolutions: ['1024*1024'], max_input_images: 1 },
+      tags: ['image-to-image', 'portrait', 'flux'],
+    },
+    {
+      id: 'dall-e-3-hd',
+      name: 'DALL-E-3 HD',
+      owned_by: 'openai',
+      architecture: { modality: 'text->image', input_modalities: ['text'], output_modalities: ['image'] },
+      capabilities: { image_generation: true, image_to_image: false, nsfw: false },
+      pricing: { per_image: { '1024x1024': 0.136, '1024x1792': 0.204, '1792x1024': 0.204 } },
+      supported_parameters: { resolutions: ['1024x1024', '1024x1792', '1792x1024'] },
     },
   ],
 };
@@ -182,6 +306,7 @@ function buildMockHostHtml() {
     window.__saveChatCalls = 0;
     window.__singleModelPrompts = [];
     window.__adoptedPresets = [];
+    window.__appendMediaCalls = [];
 
     // Simulate SillyTavern's native delegated .inline-drawer-toggle handler!
     document.addEventListener('click', (ev) => {
@@ -270,6 +395,8 @@ function buildMockHostHtml() {
     function addOneMessage(msg) {
       const div = document.createElement('div');
       div.className = 'mes';
+      const idx = chat.indexOf(msg);
+      if (idx >= 0) div.setAttribute('mesid', String(idx));
       div.dataset.nativeMes = '1';
       div.dataset.isUser = String(Boolean(msg.is_user));
       const mesText = document.createElement('div');
@@ -334,6 +461,8 @@ function buildMockHostHtml() {
 
 function startMockServer() {
   const generationRequests = [];
+  const imageGenRequests = [];
+  const imageUploadRequests = [];
   const failNextModels = new Set();
   const legacyCalls = { discover: 0, deletes: [], versions: [], installs: [], updates: [] };
 
@@ -532,6 +661,64 @@ function startMockServer() {
       return;
     }
 
+    if (urlPath === '/api/sd/nanogpt/generate' && req.method === 'POST') {
+      let bodyStr = '';
+      for await (const chunk of req) bodyStr += chunk;
+      const body = JSON.parse(bodyStr || '{}');
+      imageGenRequests.push({ endpoint: 'sd', ...body });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ image: TINY_PNG_B64 }));
+      return;
+    }
+
+    if (urlPath === '/api/images/upload' && req.method === 'POST') {
+      let bodyStr = '';
+      for await (const chunk of req) bodyStr += chunk;
+      const body = JSON.parse(bodyStr || '{}');
+      imageUploadRequests.push(body);
+      const savedPath = `/user/images/${body.ch_name || 'NanoArena'}/${body.filename || 'img'}.${body.format || 'png'}`;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ path: savedPath }));
+      return;
+    }
+
+    if (urlPath.startsWith('/characters/') || urlPath.startsWith('/user/images/')) {
+      res.writeHead(200, { 'Content-Type': 'image/png' });
+      res.end(TINY_PNG_BUF);
+      return;
+    }
+
+    if (urlPath === '/scripts/utils.js') {
+      res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' });
+      res.end(`
+        export async function saveBase64AsFile(base64, subFolder, fileName, format) {
+          const res = await fetch('/api/images/upload', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ image: base64, format, ch_name: subFolder, filename: fileName }),
+          });
+          const data = await res.json();
+          return data.path;
+        }
+      `);
+      return;
+    }
+
+    if (urlPath === '/script.js') {
+      res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' });
+      res.end(`
+        export const SCROLL_BEHAVIOR = { KEEP: 'keep' };
+        export function appendMediaToMessage(msg, _mesEl, scrollBehavior) {
+          window.__appendMediaCalls.push({
+            mediaCount: Array.isArray(msg?.extra?.media) ? msg.extra.media.length : 0,
+            mediaIndex: msg?.extra?.media_index,
+            scrollBehavior,
+          });
+        }
+      `);
+      return;
+    }
+
     if (urlPath === '/scripts/extensions/regex/engine.js') {
       res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8' });
       res.end(`
@@ -554,6 +741,8 @@ function startMockServer() {
       const firstSys = String(body.messages?.[0]?.content || '');
       const isRevise = firstSys.includes('surgical prose editor');
       const isExpand = firstSys.includes('expanding a user roleplay turn');
+      const isVisionSheet = firstSys.includes('visual reference sheets');
+      const isImagePromptDraft = firstSys.includes('visual prompts for AI image generation');
 
       generationRequests.push({
         model: body.model,
@@ -569,8 +758,50 @@ function startMockServer() {
         messages: body.messages || [],
         messagesCount: body.messages?.length || 0,
         startedAt,
-        kind: isRevise ? 'revise' : isExpand ? 'expand' : 'arena',
+        kind: isVisionSheet
+          ? 'vision_sheet'
+          : isImagePromptDraft
+            ? 'image_prompt'
+            : isRevise
+              ? 'revise'
+              : isExpand
+                ? 'expand'
+                : 'arena',
       });
+
+      if (isVisionSheet) {
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content:
+                    'Anime cel-shaded mage, crimson eyes, short dark bob hair, oversized witch hat, crimson cloak with gold trim.',
+                },
+              },
+            ],
+          }),
+        );
+        return;
+      }
+
+      if (isImagePromptDraft) {
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content:
+                    'Megumin standing inside a warm lantern-lit guild hall, crimson eyes gleaming, pointed witch hat, anime cel-shaded illustration.',
+                },
+              },
+            ],
+          }),
+        );
+        return;
+      }
 
       if (failNextModels.has(body.model)) {
         failNextModels.delete(body.model);
@@ -712,6 +943,8 @@ function startMockServer() {
         server,
         baseUrl: `http://127.0.0.1:${addr.port}`,
         generationRequests,
+        imageGenRequests,
+        imageUploadRequests,
         failNextModels,
         legacyCalls,
       });
@@ -728,7 +961,16 @@ async function launchBrowser() {
 }
 
 async function runSmokeTest() {
-  const { server, baseUrl, generationRequests, failNextModels, legacyCalls } = await startMockServer();
+  const {
+    server,
+    baseUrl,
+    generationRequests,
+    imageGenRequests,
+    imageUploadRequests,
+    failNextModels,
+    legacyCalls,
+  } = await startMockServer();
+  const directImageRequests = [];
   const browser = await launchBrowser();
   const pageErrors = [];
   const consoleErrors = [];
@@ -778,6 +1020,36 @@ async function runSmokeTest() {
         status: 200,
         contentType: 'application/json',
         body: JSON.stringify(MOCK_DETAILED_CATALOG),
+      });
+    });
+    await page.route('https://nano-gpt.com/api/subscription/v1/image-models', (route) => {
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify(MOCK_SUB_IMAGE_CATALOG),
+      });
+    });
+    await page.route('https://nano-gpt.com/api/v1/images/models', (route) => {
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify(MOCK_ALL_IMAGE_CATALOG),
+      });
+    });
+    await page.route('https://nano-gpt.com/api/v1/images', async (route) => {
+      const body = route.request().postDataJSON?.() || {};
+      directImageRequests.push(body);
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ data: [{ b64_json: TINY_PNG_B64 }] }),
+      });
+    });
+    await page.route('https://cdn.example.com/**', (route) => {
+      route.fulfill({
+        status: 200,
+        contentType: 'image/png',
+        body: TINY_PNG_BUF,
       });
     });
     await page.route('https://nano-gpt.com/api/subscription/v1/usage', (route) => {
@@ -913,9 +1185,20 @@ async function runSmokeTest() {
     assert.equal(drawerOpenCheck.hasOpen, true);
     assert.equal(drawerOpenCheck.display, 'block', '.inline-drawer-toggle must open cleanly via native handler');
 
-    // 4. Test Expand Outline + Restore Undo + Silent Send
+    // 4. v2.5.0 Slim NanoBar check (POV & Silent pills absent by default; 🎨 Img present) + Expand Outline (POV via Settings) + Restore Undo + optional Silent Send
+    const slimBarCheck = await page.evaluate(() => ({
+      povPillCount: document.querySelectorAll('[data-sna-steer-action="cycle-pov"]').length,
+      silentPillCount: document.querySelectorAll('[data-sna-steer-action="silent-send"]').length,
+      imgPillText: document.querySelector('[data-sna-role="steer-image-pill"]')?.textContent || '',
+      defaultExpandPov: window.SillyTavernNanoArena.getState().settings.expandPov,
+    }));
+    assert.equal(slimBarCheck.povPillCount, 0, 'v2.5.0 must remove 1st/2nd/3rd POV pill from NanoBar');
+    assert.equal(slimBarCheck.silentPillCount, 0, 'v2.5.0 must hide ✈️ Silent pill on NanoBar by default');
+    assert.equal(slimBarCheck.imgPillText, '🎨 Img', 'v2.5.0 must show 🎨 Img pill on NanoBar');
+    assert.equal(slimBarCheck.defaultExpandPov, '1st', 'expandPov must default to 1st person');
+
     await page.fill('#send_textarea', 'enter tavern in rain');
-    await page.click('[data-sna-steer-action="cycle-pov"]'); // 1st -> 2nd
+    await page.selectOption('.sna-settings-drawer select[data-sna-setting="expandPov"]', '2nd');
     await page.click('[data-sna-steer-action="expand"]');
     await page.waitForFunction(() =>
       document.getElementById('send_textarea').value.includes('oak tavern door'),
@@ -924,7 +1207,9 @@ async function runSmokeTest() {
     const restoredOutline = await page.inputValue('#send_textarea');
     assert.equal(restoredOutline, 'enter tavern in rain', 'Restore Undo should revert outline');
 
-    // Silent Send submits user message without AI generation
+    // Optional Silent Send toggle in Settings reveals ✈️ Silent pill and submits silently, then hides again
+    await page.check('.sna-settings-drawer input[data-sna-setting="showSilentSendPill"]');
+    await page.waitForSelector('[data-sna-steer-action="silent-send"]');
     await page.click('[data-sna-steer-action="silent-send"]');
     const afterSilent = await page.evaluate(() => ({
       textarea: document.getElementById('send_textarea').value,
@@ -933,6 +1218,8 @@ async function runSmokeTest() {
     assert.equal(afterSilent.textarea, '');
     assert.equal(afterSilent.lastMsg.is_user, true);
     assert.equal(afterSilent.lastMsg.mes, 'enter tavern in rain');
+    await page.uncheck('.sna-settings-drawer input[data-sna-setting="showSilentSendPill"]');
+    assert.equal(await page.locator('[data-sna-steer-action="silent-send"]').count(), 0);
 
     // 5. Open Curator modal, verify z-index > 30000, >=44px mobile touch targets, unified scroll + collapsible lineup, arm 3 models, enable Blind Mode
     await page.click('.sna-curator-toolbar button[data-sna-action="open-curator"]');
@@ -1474,7 +1761,7 @@ async function runSmokeTest() {
     await page.click('[data-sna-component="curator-modal"] button[data-sna-modal-action="self-update"]');
     await page.waitForFunction(() => {
       const t = document.querySelector('[data-sna-component="toast"]');
-      return t && t.textContent.includes('NanoArena v2.4.1 is already on the latest commit');
+      return t && t.textContent.includes('NanoArena v2.5.0 is already on the latest commit');
     });
     assert.equal(legacyCalls.updates.length, preUpdateCalls + 1, 'Expected /api/extensions/update called once');
 
@@ -1856,7 +2143,7 @@ async function runSmokeTest() {
           liveCharacters[chid].shallow = false;
           liveCharacters[chid].data = {
             alternate_greetings: [
-              '**Scene 2: Crimson Guild Hall**\n\n"Morning {{user}}! Ready for our second quest together?" {{char}} grins.',
+              '**Scene 2: Crimson Guild Hall**\n\n![Guild Hall Art](https://cdn.example.com/guild-hall.png)\n\n"Morning {{user}}! Ready for our second quest together?" {{char}} grins.',
               '**Scene 3: Castle Courtyard**\n\n"Final test of Explosion magic, {{user}}!"',
             ],
           };
@@ -2165,6 +2452,7 @@ async function runSmokeTest() {
         extra: { model: 'anthropic/claude-sonnet-4', token_count: 180 },
       };
       ctx.chat.push(newMsg);
+      ctx.addOneMessage(newMsg);
       const newIdx = ctx.chat.length - 1;
       await ctx.eventSource.emit(ctx.eventTypes.MESSAGE_RECEIVED, newIdx);
       await ctx.eventSource.emit(ctx.eventTypes.CHARACTER_MESSAGE_RENDERED, newIdx);
@@ -2248,6 +2536,186 @@ async function runSmokeTest() {
     await page.keyboard.press('Escape');
     await page.waitForSelector('[data-sna-component="usage-sheet"]', { state: 'hidden' });
 
+    // 12j. v2.5.0 Mobile 390x844 NanoGPT Image Studio, Card Art Reference, 4-Model Image Arena & Auto-Illustrate:
+    const imgPillPlacement = await page.evaluate(() => {
+      const imgEl = document.querySelector('[data-sna-role="steer-image-pill"]');
+      const usageEl = document.querySelector('[data-sna-role="steer-usage-pill"]');
+      const noteEl = document.querySelector('[data-sna-steer-action="toggle-note"]');
+      const ir = imgEl?.getBoundingClientRect();
+      const ur = usageEl?.getBoundingClientRect();
+      const nr = noteEl?.getBoundingClientRect();
+      return {
+        exists: Boolean(imgEl),
+        text: imgEl?.textContent || '',
+        ignoreAttr: imgEl?.getAttribute('data-swipe-ignore'),
+        left: ir?.left ?? -1,
+        right: ir?.right ?? 9999,
+        usageRight: ur?.right ?? 0,
+        noteLeft: nr?.left ?? 0,
+      };
+    });
+    assert.equal(imgPillPlacement.exists, true, '🎨 Img pill must render in NanoBar');
+    assert.equal(imgPillPlacement.text, '🎨 Img');
+    assert.equal(imgPillPlacement.ignoreAttr, 'true', '🎨 Img pill must inherit data-swipe-ignore=true');
+    assert.ok(
+      imgPillPlacement.left >= imgPillPlacement.usageRight - 1 &&
+        imgPillPlacement.right <= imgPillPlacement.noteLeft + 1,
+      '🎨 Img pill must sit directly after ⚡ Usage and before 🎬 Note',
+    );
+
+    // Tap 🎨 Img -> opens body-mounted [data-sna-component="image-sheet"] (z-index >= 30120)
+    await page.click('[data-sna-role="steer-image-pill"]');
+    await page.waitForSelector('[data-sna-component="image-sheet"]:not(.sna-hidden)');
+    await page.waitForSelector('[data-sna-image-model-card="chroma"]');
+
+    const imgSheetCheck = await page.evaluate(() => {
+      const sheet = document.querySelector('[data-sna-component="image-sheet"]');
+      const chromaMod = document
+        .querySelector('[data-sna-image-model-card="chroma"] [data-sna-role="image-mod-badge"]')
+        ?.textContent || '';
+      const dalleMod = document
+        .querySelector('[data-sna-image-model-card="dall-e-3-hd"] [data-sna-role="image-mod-badge"]')
+        ?.textContent || '';
+      const pulidRef = document
+        .querySelector('[data-sna-image-model-card="wavespeed-ai/flux-pulid"] [data-sna-role="image-ref-badge"]')
+        ?.textContent || '';
+      const utilityCardCount = document.querySelectorAll('[data-sna-image-model-card="bria/upscale-exact"]').length;
+      const refThumbs = [...document.querySelectorAll('[data-sna-role="card-art-strip"] .sna-img-ref-thumb')].map(
+        (el) => el.dataset.snaRefUrl,
+      );
+      const resOptions = [...document.querySelectorAll('[data-sna-role="image-resolution-select"] option')].map(
+        (o) => o.value,
+      );
+      return {
+        parentTag: sheet?.parentElement?.tagName,
+        zIndex: Number(getComputedStyle(sheet).zIndex),
+        insideChat: Boolean(document.getElementById('chat')?.contains(sheet)),
+        insideSheld: Boolean(document.getElementById('sheld')?.contains(sheet)),
+        chromaMod,
+        dalleMod,
+        pulidRef,
+        utilityCardCount,
+        refThumbs,
+        resOptions,
+      };
+    });
+    assert.equal(imgSheetCheck.parentTag, 'BODY', 'image-sheet must mount directly on document.body');
+    assert.ok(imgSheetCheck.zIndex >= 30120, `Expected image-sheet z-index >= 30120, got ${imgSheetCheck.zIndex}`);
+    assert.equal(imgSheetCheck.insideChat, false);
+    assert.equal(imgSheetCheck.insideSheld, false);
+    assert.ok(imgSheetCheck.chromaMod.includes('🔓 Uncensored'), `Expected 🔓 Uncensored on Chroma, got ${imgSheetCheck.chromaMod}`);
+    assert.ok(imgSheetCheck.dalleMod.includes('🔒 Strict'), `Expected 🔒 Strict on DALL-E-3 HD, got ${imgSheetCheck.dalleMod}`);
+    assert.ok(imgSheetCheck.pulidRef.includes('📸 Ref'), `Expected 📸 Ref on Flux PuLID, got ${imgSheetCheck.pulidRef}`);
+    assert.equal(imgSheetCheck.utilityCardCount, 0, 'Utility upscaler bria/upscale-exact must be hidden');
+    assert.equal(imgSheetCheck.refThumbs.length, 2, 'Must discover both character portrait and embedded greeting image');
+    assert.ok(imgSheetCheck.refThumbs.some((u) => u.includes('Megumin')));
+    assert.ok(imgSheetCheck.refThumbs.some((u) => u.includes('guild-hall.png')));
+    assert.ok(imgSheetCheck.resOptions.includes('720*1280'), 'z-image-turbo must populate live *-delimited resolutions');
+
+    // Verify Gboard focus preservation while typing sequentially into [data-sna-role="image-prompt-input"]
+    const imgPromptInput = page.locator('[data-sna-role="image-prompt-input"]');
+    await imgPromptInput.click();
+    await imgPromptInput.pressSequentially('Lantern-lit crimson mage guild hall portrait', { delay: 6 });
+    const imgPromptFocus = await page.evaluate(() => {
+      const ta = document.querySelector('[data-sna-role="image-prompt-input"]');
+      return { value: ta?.value || '', focused: document.activeElement === ta };
+    });
+    assert.equal(imgPromptFocus.value, 'Lantern-lit crimson mage guild hall portrait');
+    assert.equal(imgPromptFocus.focused, true, 'Typing custom image prompt must preserve Gboard focus');
+
+    // Switch to ⚔️ Image Arena, click 🟢 Sub 4-Pack ($0), run 4-model parallel Image Arena!
+    const preSdCount = imageGenRequests.length;
+    const preDirectCount = directImageRequests.length;
+    const preUploadCount = imageUploadRequests.length;
+    const preUsageTurns = await page.evaluate(() => window.SillyTavernNanoArena.getUsageSummary().sessionTurns);
+
+    await page.click('[data-sna-component="image-sheet"] button[data-sna-image-action="set-mode"][data-sna-mode="arena"]');
+    await page.click('[data-sna-component="image-sheet"] button[data-sna-image-action="apply-sub-pack"]');
+    await page.click('[data-sna-component="image-sheet"] button[data-sna-image-action="run-generate"]');
+    await page.waitForFunction(
+      () => document.querySelectorAll('[data-sna-component="image-sheet"] .sna-img-status-done').length === 4,
+    );
+
+    // 3 pure T2I Sub models hit /api/sd/nanogpt/generate; qwen-image (supportsReferenceImage + local key saved in 12i) hits /api/v1/images with input_references!
+    assert.equal(imageGenRequests.length - preSdCount, 3, 'Expected 3 T2I Sub models on /api/sd/nanogpt/generate');
+    assert.equal(directImageRequests.length - preDirectCount, 1, 'Expected qwen-image Ref model on /api/v1/images');
+    assert.ok(
+      Array.isArray(directImageRequests.at(-1)?.input_references) &&
+        directImageRequests.at(-1).input_references.length === 1,
+      'Direct Ref call must send input_references',
+    );
+    assert.equal(directImageRequests.at(-1).imageDataUrls, undefined, 'Never mix input_references with imageDataUrls');
+
+    // Verify tap-to-zoom opens zoom overlay, then close zoom and click ✓ Pick on first card -> appends to msg.extra.media!
+    await page.click('[data-sna-component="image-sheet"] [data-sna-image-action="zoom-slot"] >> nth=0');
+    await page.waitForSelector('[data-sna-role="image-zoom-overlay"]');
+    await page.click('[data-sna-image-action="close-zoom"]');
+    await page.waitForSelector('[data-sna-role="image-zoom-overlay"]', { state: 'hidden' });
+
+    await page.click('[data-sna-component="image-sheet"] [data-sna-image-action="attach-slot"] >> nth=0');
+    await page.waitForFunction(
+      () => (window.SillyTavern.getContext().chat.at(-1)?.extra?.media?.length || 0) >= 1,
+    );
+
+    const postAttachCheck = await page.evaluate(() => {
+      const last = window.SillyTavern.getContext().chat.at(-1);
+      const usage = window.SillyTavernNanoArena.getUsageSummary();
+      return {
+        mediaLen: last?.extra?.media?.length || 0,
+        mediaUrl: last?.extra?.media?.[0]?.url || '',
+        mediaIndex: last?.extra?.media_index,
+        appendCalls: window.__appendMediaCalls.length,
+        usageTurns: usage.sessionTurns,
+        lastKind: usage.lastTurn?.kind,
+      };
+    });
+    assert.equal(postAttachCheck.mediaLen, 1);
+    assert.ok(postAttachCheck.mediaUrl.startsWith('/user/images/'), `Saved URL should be disk path, got ${postAttachCheck.mediaUrl}`);
+    assert.equal(postAttachCheck.mediaIndex, 0);
+    assert.ok(imageUploadRequests.length > preUploadCount, 'Image should persist via saveBase64AsFile / /api/images/upload');
+    assert.ok(postAttachCheck.appendCalls >= 1, 'Native appendMediaToMessage should be invoked');
+    assert.ok(postAttachCheck.usageTurns > preUsageTurns, 'Image Arena must update ⚡ usage tracker');
+    assert.equal(postAttachCheck.lastKind, 'image');
+
+    // Enable Auto-Illustrate -> verify NanoBar pill switches to `🎨 Auto ●` -> emit new assistant reply -> auto-attaches 1 image!
+    await page.click('[data-sna-role="image-auto-toggle"]');
+    await page.keyboard.press('Escape');
+    await page.waitForSelector('[data-sna-component="image-sheet"]', { state: 'hidden' });
+
+    assert.equal(
+      await page.textContent('[data-sna-role="steer-image-pill"]'),
+      '🎨 Auto ●',
+      'NanoBar image pill must show 🎨 Auto ● when Auto-Illustrate is enabled',
+    );
+
+    const preAutoSdCount = imageGenRequests.length;
+    await page.evaluate(async () => {
+      const ctx = window.SillyTavern.getContext();
+      const autoReply = {
+        name: 'Megumin',
+        is_user: false,
+        is_system: false,
+        send_date: '2026-12-30T16:45:00Z',
+        mes: 'Explosion magic shimmered across the sunset horizon as Megumin tipped her hat.',
+        swipe_id: 0,
+        extra: { model: 'deepseek/deepseek-v4-flash' },
+      };
+      ctx.chat.push(autoReply);
+      ctx.addOneMessage(autoReply);
+      const newIdx = ctx.chat.length - 1;
+      await ctx.eventSource.emit(ctx.eventTypes.CHARACTER_MESSAGE_RENDERED, newIdx);
+    });
+
+    await page.waitForFunction(
+      () => (window.SillyTavern.getContext().chat.at(-1)?.extra?.media?.length || 0) === 1,
+    );
+    assert.equal(
+      imageGenRequests.length,
+      preAutoSdCount + 1,
+      'Auto-Illustrate must generate strictly 1 image with activeModelId even when Studio tab was in Arena mode',
+    );
+    assert.equal(imageGenRequests.at(-1).model, 'z-image-turbo');
+
     // 13. CRITICAL: Verify ZERO unauthorized custom elements were ever inserted inside #chat OR #sheld!
     const finalDomSafety = await page.evaluate(() => ({
       unauthorizedChatMutations: window.__unauthorizedChatMutations,
@@ -2268,10 +2736,9 @@ async function runSmokeTest() {
     assert.deepEqual(consoleErrors, [], `Unexpected console errors: ${consoleErrors.join('; ')}`);
 
     console.log(
-      `[Playwright E2E v2.2.3 PASS] Mobile 390x844 smoke test green! ` +
-        `v1-v2.2.3 flows verified, pressSequentially C4/C1 focus preserved, C2 per-card CSS isolated, ` +
-        `H2 reasoning-stop safe, Gboard 460px card height preserved, N1/N2 touch/Escape/Back verified, ` +
-        `persistent localStorage Arena Recovery + full reload + Retry + auto-clear verified, ` +
+      `[Playwright E2E v2.5.0 PASS] Mobile 390x844 smoke test green! ` +
+        `v1-v2.5.0 flows verified: slimmed NanoBar (-POV/-Silent, +🎨 Img), Image Studio + 3-tier moderation, ` +
+        `Card Art Reference + 4-Model Image Arena + Auto-Illustrate + native gallery swipes, ` +
         `0 unauthorized #chat/#sheld mutations.`,
     );
   } finally {

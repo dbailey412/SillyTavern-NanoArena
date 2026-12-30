@@ -43,6 +43,7 @@ export function createSettingsUiController({
   onOpenStitch,
   onOpenGreetings = null,
   onOpenUsage = null,
+  onOpenImage = null,
   onSelfUpdate,
   onHealPresetAutoGuard,
   doc = globalThis.document,
@@ -91,6 +92,7 @@ export function createSettingsUiController({
       else if (action === 'open-stitch') onOpenStitch?.();
       else if (action === 'open-greetings') onOpenGreetings?.();
       else if (action === 'open-usage') onOpenUsage?.();
+      else if (action === 'open-image') onOpenImage?.();
       else if (action === 'self-update') onSelfUpdate?.();
       else if (action === 'heal-preset-auto-guard') onHealPresetAutoGuard?.(true);
       else if (action === 'settings-add-same') {
@@ -165,6 +167,8 @@ export function createSettingsUiController({
           settings.reviseHelperModelId = val;
         } else if (key === 'samplerSpiceMode') {
           settings.samplerSpiceMode = normalizeSamplerSpiceMode(val);
+        } else if (key === 'expandPov' && ['1st', '2nd', '3rd'].includes(val)) {
+          settings.expandPov = val;
         }
       }
       saveExtensionSettings(context);
@@ -282,6 +286,7 @@ export function createSettingsUiController({
         <button type="button" class="sna-btn sna-btn-ghost" data-sna-settings-action="open-stitch">🧬 Stitch Swipes</button>
         <button type="button" class="sna-btn sna-btn-ghost" data-sna-settings-action="open-greetings">📖 Scenes</button>
         <button type="button" class="sna-btn sna-btn-ghost" data-sna-settings-action="open-usage">⚡ Usage &amp; Quota</button>
+        <button type="button" class="sna-btn sna-btn-ghost" data-sna-settings-action="open-image">🎨 Image Studio</button>
         <button type="button" class="sna-btn sna-btn-ghost" data-sna-settings-action="open-leaderboard">🏆 Leaderboard</button>
         <button type="button" class="sna-btn sna-btn-ghost" data-sna-settings-action="refresh-catalog">↻ Refresh</button>
       </div>
@@ -307,11 +312,19 @@ export function createSettingsUiController({
         </label>
         <label class="sna-check-row">
           <input type="checkbox" data-sna-setting="showSteeringBar" ${settings.showSteeringBar ? 'checked' : ''} />
-          <span>Show compact Composer Steering Bar (Note, Regen, Expand, Silent)</span>
+          <span>Show compact Composer Steering Bar (Usage, Img, Note, Regen, Expand, Revise)</span>
         </label>
         <label class="sna-check-row">
           <input type="checkbox" data-sna-setting="showUsagePill" ${settings.showUsagePill !== false ? 'checked' : ''} />
           <span>Show compact ⚡ Usage &amp; Quota pill in Steering Bar</span>
+        </label>
+        <label class="sna-check-row">
+          <input type="checkbox" data-sna-setting="showImagePill" ${settings.showImagePill !== false ? 'checked' : ''} />
+          <span>Show compact 🎨 Img pill in Steering Bar</span>
+        </label>
+        <label class="sna-check-row">
+          <input type="checkbox" data-sna-setting="showSilentSendPill" ${settings.showSilentSendPill === true ? 'checked' : ''} />
+          <span>Show ✈️ Silent send pill in Steering Bar</span>
         </label>
         <label class="sna-check-row">
           <input type="checkbox" data-sna-setting="armedArenaMode" ${settings.armedArenaMode ? 'checked' : ''} />
@@ -338,6 +351,14 @@ export function createSettingsUiController({
             <option value="off" ${curSpice === 'off' ? 'selected' : ''}>Off (exact preset samplers)</option>
             <option value="subtle" ${curSpice === 'subtle' ? 'selected' : ''}>Subtle (±10% coupled)</option>
             <option value="wildcard" ${curSpice === 'wildcard' ? 'selected' : ''}>Wildcard (Coupled Safe-Band)</option>
+          </select>
+        </div>
+        <div class="sna-settings-helper-row">
+          <label class="sna-muted" for="sna_settings_expand_pov">Expand Outline POV:</label>
+          <select id="sna_settings_expand_pov" class="sna-select-compact" data-sna-setting="expandPov">
+            <option value="1st" ${(settings.expandPov || '1st') === '1st' ? 'selected' : ''}>1st Person ("I")</option>
+            <option value="2nd" ${settings.expandPov === '2nd' ? 'selected' : ''}>2nd Person ("you")</option>
+            <option value="3rd" ${settings.expandPov === '3rd' ? 'selected' : ''}>3rd Person (Character Name)</option>
           </select>
         </div>
         <div class="sna-settings-helper-row">
@@ -409,6 +430,11 @@ export function createSettingsUiController({
         comp: 'menu-item-usage',
         label: '⚡ NanoGPT Usage & Quota',
         handler: () => onOpenUsage?.(),
+      },
+      {
+        comp: 'menu-item-image',
+        label: '🎨 NanoGPT Image Studio & Arena',
+        handler: () => onOpenImage?.(),
       },
     ];
 

@@ -2377,3 +2377,428 @@
   color: #bae6fd;
   font-size: 11px;
 }
+
+
+/* ==========================================================================
+   v2.5.0 Additions — 🎨 Image Pill, NanoGPT Image Studio & 2–4 Image Arena
+   ========================================================================== */
+
+.sna-steer-pill-image {
+  border-color: rgba(244, 114, 182, 0.42);
+  background: rgba(219, 39, 119, 0.14);
+  color: #fce7f3;
+}
+
+.sna-steer-pill-image-auto {
+  border-color: rgba(52, 211, 153, 0.72);
+  background: linear-gradient(135deg, rgba(16, 185, 129, 0.24), rgba(219, 39, 119, 0.22));
+  color: #ecfdf5;
+  box-shadow: 0 0 0 1px rgba(52, 211, 153, 0.28);
+}
+
+.sna-img-sheet-shell {
+  max-width: 760px;
+}
+
+.sna-img-header {
+  align-items: flex-start;
+}
+
+.sna-img-header-left {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.sna-img-header-title-row,
+.sna-img-mode-row,
+.sna-img-chips-row,
+.sna-img-orient-row,
+.sna-img-actions-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.sna-img-sheet-body {
+  padding: 12px;
+  gap: 12px;
+}
+
+.sna-img-section {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 11px 12px;
+  border-radius: 12px;
+  background: rgba(21, 29, 46, 0.88);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.sna-img-section-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 13px;
+}
+
+.sna-img-prompt-input {
+  min-height: 76px;
+}
+
+.sna-img-neg-details summary {
+  cursor: pointer;
+  margin-bottom: 6px;
+}
+
+.sna-img-neg-input {
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.sna-img-gen-btn {
+  flex: 1 1 160px;
+}
+
+.sna-img-auto-attach-row {
+  font-size: 12px;
+  color: #cbd5e1;
+}
+
+.sna-img-auto-on {
+  border-color: rgba(52, 211, 153, 0.75) !important;
+  background: rgba(16, 185, 129, 0.25) !important;
+  color: #d1fae5 !important;
+}
+
+.sna-img-payg-confirm {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.sna-img-payg-confirm-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.sna-img-card-art-box {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: rgba(11, 16, 27, 0.65);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.sna-img-ref-strip {
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  padding-bottom: 4px;
+  -webkit-overflow-scrolling: touch;
+}
+
+.sna-img-ref-thumb {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  width: 72px;
+  padding: 4px;
+  border-radius: 9px;
+  border: 2px solid rgba(255, 255, 255, 0.14);
+  background: rgba(15, 23, 42, 0.8);
+  color: #cbd5e1;
+  font-size: 10px;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+.sna-img-ref-thumb img {
+  width: 60px;
+  height: 60px;
+  object-fit: cover;
+  border-radius: 6px;
+  background: #0b101b;
+}
+
+.sna-img-ref-thumb span {
+  width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: center;
+}
+
+.sna-img-ref-thumb-active {
+  border-color: #38bdf8;
+  background: rgba(56, 189, 248, 0.18);
+  color: #f0f9ff;
+}
+
+.sna-img-ref-hint {
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.sna-img-res-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.sna-img-res-select {
+  flex: 1 1 200px;
+  min-height: 40px;
+}
+
+.sna-img-arena-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.sna-img-arena-bar-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.sna-img-arena-chip {
+  gap: 5px;
+}
+
+.sna-img-chip-x {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  border: none;
+  background: rgba(255, 255, 255, 0.14);
+  color: #f8fafc;
+  cursor: pointer;
+}
+
+.sna-img-model-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  max-height: 360px;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+.sna-img-model-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: rgba(11, 16, 27, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.sna-img-model-row-active {
+  border-color: rgba(56, 189, 248, 0.7);
+  background: rgba(30, 58, 138, 0.24);
+}
+
+.sna-img-model-info {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.sna-img-model-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  font-size: 13px;
+}
+
+.sna-badge-uncensored {
+  background: rgba(16, 185, 129, 0.18);
+  color: #6ee7b7;
+  border: 1px solid rgba(16, 185, 129, 0.45);
+}
+
+.sna-badge-permissive {
+  background: rgba(249, 115, 22, 0.18);
+  color: #fdba74;
+  border: 1px solid rgba(249, 115, 22, 0.45);
+}
+
+.sna-badge-strict {
+  background: rgba(148, 163, 184, 0.2);
+  color: #cbd5e1;
+  border: 1px solid rgba(148, 163, 184, 0.42);
+}
+
+.sna-badge-danger {
+  background: rgba(239, 68, 68, 0.2);
+  color: #fca5a5;
+  border: 1px solid rgba(248, 113, 113, 0.52);
+}
+
+.sna-badge-ref {
+  background: rgba(139, 92, 246, 0.22);
+  color: #ddd6fe;
+  border: 1px solid rgba(167, 139, 250, 0.52);
+}
+
+.sna-img-results-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.sna-img-results-single {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.sna-img-result-card {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 8px;
+  border-radius: 10px;
+  background: rgba(11, 16, 27, 0.8);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  min-width: 0;
+}
+
+.sna-img-result-head {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.sna-img-result-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: #f8fafc;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sna-img-result-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.sna-img-preview-btn {
+  padding: 0;
+  border: none;
+  border-radius: 8px;
+  overflow: hidden;
+  background: #060910;
+  cursor: pointer;
+  width: 100%;
+  aspect-ratio: 3 / 4;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.sna-img-results-single .sna-img-preview-btn {
+  max-height: 360px;
+  aspect-ratio: auto;
+}
+
+.sna-img-preview-btn img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.sna-img-card-loading {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 140px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.04);
+  color: #94a3b8;
+  font-size: 12px;
+}
+
+.sna-img-card-error {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.sna-img-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.sna-img-card-actions > button {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.sna-img-zoom-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 30135;
+  display: flex;
+  flex-direction: column;
+  background: rgba(3, 6, 12, 0.96);
+}
+
+.sna-img-zoom-bar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: calc(10px + env(safe-area-inset-top, 0px)) 12px 10px;
+  background: rgba(15, 20, 32, 0.92);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.12);
+  font-size: 13px;
+}
+
+.sna-img-zoom-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.sna-img-zoom-stage {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 12px;
+}
+
+.sna-img-zoom-stage img {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  border-radius: 8px;
+}

@@ -24,6 +24,12 @@ import {
 } from './src/curator-sync.js';
 import { createDirectorNoteStore } from './src/director-note.js';
 import { createGreetingsSheetController } from './src/greetings-ui.js';
+import {
+  applyFilterHitsToImageCatalog,
+  fetchNanoGptImageCatalog,
+} from './src/image-catalog.js';
+import { createAutoIllustrateCoordinator } from './src/image-runner.js';
+import { createImageStudioSheetController } from './src/image-ui.js';
 import { getActivePresetName } from './src/preset-assembler.js';
 import { createReviseSheetController } from './src/revise-ui.js';
 import { applySamplersToActiveSettings, buildSamplerArenaSlots } from './src/sampler-spice.js';
@@ -58,7 +64,17 @@ const state = {
 };
 
 let catalogRefreshPromise = null;
+let imageCatalogRefreshPromise = null;
 const arenaRecovery = createArenaRecoveryStore();
+
+const imageState = {
+  imageCatalogModels: [],
+  imageCatalogMap: new Map(),
+  isLoadingImageCatalog: false,
+  imageCatalogFetchedAt: 0,
+  imageCatalogError: null,
+  selectedRefImageUrl: '',
+};
 
 let toolbarCtrl = null;
 let modalCtrl = null;
@@ -70,6 +86,8 @@ let stitchSheetCtrl = null;
 let reviseSheetCtrl = null;
 let greetingsSheetCtrl = null;
 let usageSheetCtrl = null;
+let imageSheetCtrl = null;
+let autoIllustrateCtrl = null;
 
 const usageTracker = createUsageTracker({
   onChange() {
@@ -77,8 +95,62 @@ const usageTracker = createUsageTracker({
     if (usageSheetCtrl?.isOpen()) {
       usageSheetCtrl.render();
     }
+    if (imageSheetCtrl?.isOpen()) {
+      imageSheetCtrl.render();
+    }
   },
 });
+
+function getImageState() {
+  return imageState;
+}
+
+function rebuildImageCatalogMap(models) {
+  const map = new Map();
+  for (const m of models) {
+    if (m?.id) map.set(m.id, m);
+  }
+  imageState.imageCatalogMap = map;
+}
+
+function syncImageFilterHitsIntoMemory() {
+  if (imageState.imageCatalogModels.length === 0) return;
+  imageState.imageCatalogModels = applyFilterHitsToImageCatalog(imageState.imageCatalogModels);
+  rebuildImageCatalogMap(imageState.imageCatalogModels);
+}
+
+async function refreshImageCatalog(forceRefresh = false) {
+  if (imageState.isLoadingImageCatalog && imageCatalogRefreshPromise) {
+    return imageCatalogRefreshPromise;
+  }
+  imageState.isLoadingImageCatalog = true;
+  imageState.imageCatalogError = null;
+  if (imageSheetCtrl?.isOpen()) imageSheetCtrl.render();
+
+  imageCatalogRefreshPromise = (async () => {
+    try {
+      const result = await fetchNanoGptImageCatalog({ forceRefresh });
+      imageState.imageCatalogModels = result.models;
+      imageState.imageCatalogFetchedAt = result.fetchedAt;
+      imageState.imageCatalogError = result.error;
+      rebuildImageCatalogMap(result.models);
+      return result;
+    } catch (err) {
+      imageState.imageCatalogError = err?.message || String(err);
+      return null;
+    } finally {
+      imageState.isLoadingImageCatalog = false;
+      imageCatalogRefreshPromise = null;
+      if (imageSheetCtrl?.isOpen()) imageSheetCtrl.render();
+    }
+  })();
+
+  return imageCatalogRefreshPromise;
+}
+
+function openImageStudio() {
+  imageSheetCtrl?.open();
+}
 
 function handleArenaUsageUpdate(runState, opts = {}) {
   if (!runState) return;
@@ -592,8 +664,11 @@ function handleChatChanged() {
   stitchSheetCtrl?.close?.();
   greetingsSheetCtrl?.close?.();
   usageSheetCtrl?.close?.();
+  imageSheetCtrl?.close?.();
+  imageState.selectedRefImageUrl = '';
   usageTracker.finalizeOpenArenaTurn();
   usageTracker.seedExistingChatMessages(state.context);
+  autoIllustrateCtrl?.seedExistingChat?.(state.context);
 
   steeringBarCtrl?.render();
   settingsUiCtrl?.render();
@@ -699,14 +774,24 @@ function bindEventSourceListeners() {
   for (const evt of new Set(messageTrackEvents)) {
     eventSource.on(evt, (messageIndex) => {
       refreshLiveContext();
+      const idx = typeof messageIndex === 'number' ? messageIndex : null;
       const recorded = usageTracker.recordSingleModelChatMessage({
         context: state.context,
-        messageIndex: typeof messageIndex === 'number' ? messageIndex : null,
+        messageIndex: idx,
         catalogMap: state.catalogMap,
         openaiMod: state.openaiMod,
       });
       if (recorded) {
         void usageTracker.refreshAccountUsage({ force: false });
+      }
+      if (
+        evt === eventTypes.CHARACTER_MESSAGE_RENDERED ||
+        evt === 'character_message_rendered'
+      ) {
+        void autoIllustrateCtrl?.maybeIllustrateMessage?.({
+          messageIndex: idx,
+          source: 'single',
+        });
       }
       steeringBarCtrl?.render();
       hydrateCurrentCharacterAndRender();
@@ -714,8 +799,13 @@ function bindEventSourceListeners() {
   }
 
   if (eventTypes.MESSAGE_SWIPED) {
-    eventSource.on(eventTypes.MESSAGE_SWIPED, () => {
+    eventSource.on(eventTypes.MESSAGE_SWIPED, (messageIndex) => {
       refreshLiveContext();
+      const idx = typeof messageIndex === 'number' ? messageIndex : null;
+      void autoIllustrateCtrl?.maybeIllustrateMessage?.({
+        messageIndex: idx,
+        source: 'single',
+      });
       steeringBarCtrl?.render();
       hydrateCurrentCharacterAndRender();
     });
@@ -872,6 +962,10 @@ export async function initNanoArena() {
       settingsUiCtrl?.render();
       steeringBarCtrl?.render();
       if (modalCtrl?.isOpen()) modalCtrl.render();
+      void autoIllustrateCtrl?.maybeIllustrateMessage?.({
+        messageIndex: result?.messageIndex ?? null,
+        source: 'arena_commit',
+      });
       return result;
     },
     async onCommitStitched(runState, { text, donors }) {
@@ -887,6 +981,10 @@ export async function initNanoArena() {
       settingsUiCtrl?.render();
       steeringBarCtrl?.render();
       if (modalCtrl?.isOpen()) modalCtrl.render();
+      void autoIllustrateCtrl?.maybeIllustrateMessage?.({
+        messageIndex: result?.messageIndex ?? null,
+        source: 'arena_commit',
+      });
       return result;
     },
     onOpenCurator() {
@@ -946,10 +1044,42 @@ export async function initNanoArena() {
     },
   });
 
+  autoIllustrateCtrl = createAutoIllustrateCoordinator({
+    getState,
+    getImageState,
+    usageTracker,
+    onStateChanged() {
+      steeringBarCtrl?.render();
+      if (imageSheetCtrl?.isOpen()) {
+        imageSheetCtrl.render();
+      }
+    },
+    onToast(msg) {
+      drawerCtrl?.showToast(msg);
+    },
+  });
+
+  imageSheetCtrl = createImageStudioSheetController({
+    getState,
+    getImageState,
+    autoIllustrateCtrl,
+    usageTracker,
+    onRefreshImageCatalog: refreshImageCatalog,
+    onFilterHitsUpdated: syncImageFilterHitsIntoMemory,
+    onStateChanged() {
+      steeringBarCtrl?.render();
+      settingsUiCtrl?.render();
+    },
+    onToast(msg) {
+      drawerCtrl?.showToast(msg);
+    },
+  });
+
   steeringBarCtrl = createSteeringBarController({
     getState,
     directorNoteStore,
     getUsageSummary: () => usageTracker.getSummary(),
+    isAutoImageEnabled: () => Boolean(autoIllustrateCtrl?.isEnabled?.()),
     onLaunchArenaRegen() {
       return handleLaunchArena(null, { skipUserSubmit: true });
     },
@@ -964,6 +1094,9 @@ export async function initNanoArena() {
     },
     onOpenUsage() {
       usageSheetCtrl?.open();
+    },
+    onOpenImage() {
+      openImageStudio();
     },
     onHelperUsage: handleHelperUsage,
     onToast(msg) {
@@ -1001,6 +1134,9 @@ export async function initNanoArena() {
     onOpenUsage() {
       usageSheetCtrl?.open();
     },
+    onOpenImage() {
+      openImageStudio();
+    },
     onSelfUpdate() {
       return handleSelfUpdate();
     },
@@ -1010,6 +1146,7 @@ export async function initNanoArena() {
   });
 
   usageTracker.seedExistingChatMessages(state.context);
+  autoIllustrateCtrl.seedExistingChat(state.context);
   toolbarCtrl.render();
   settingsUiCtrl.render();
   steeringBarCtrl.render();
@@ -1036,6 +1173,18 @@ export async function initNanoArena() {
     openUsage: () => usageSheetCtrl?.open(),
     setUsageApiKey: (k) => usageTracker.setApiKey(k),
     refreshUsage: (opts) => usageTracker.refreshAccountUsage(opts),
+    openImageStudio,
+    closeImageStudio: () => imageSheetCtrl?.close?.(),
+    refreshImageCatalog,
+    setAutoIllustrate: (enabled, opts) => autoIllustrateCtrl?.setEnabled?.(enabled, opts),
+    getImageStudioState: () => ({
+      imageCatalogModels: imageState.imageCatalogModels,
+      imageCatalogFetchedAt: imageState.imageCatalogFetchedAt,
+      imageCatalogError: imageState.imageCatalogError,
+      selectedRefImageUrl: imageState.selectedRefImageUrl,
+      autoEnabled: Boolean(autoIllustrateCtrl?.isEnabled?.()),
+      settings: state.settings?.imageStudio || null,
+    }),
     getDirectorNote: () => directorNoteStore?.get() || '',
     setDirectorNote: (val) => directorNoteStore?.set(val),
     checkSelfUpdate: (opts) => handleSelfUpdate(opts),
@@ -1063,8 +1212,9 @@ export async function initNanoArena() {
     void handleHealPresetAutoGuard(false);
   }
 
-  // Load dual NanoGPT catalog asynchronously
+  // Load dual NanoGPT text catalog asynchronously, and warm image catalog non-blockingly
   await refreshCatalog(false);
+  void refreshImageCatalog(false);
   return state;
 }
 
