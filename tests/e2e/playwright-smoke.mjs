@@ -1474,7 +1474,7 @@ async function runSmokeTest() {
     await page.click('[data-sna-component="curator-modal"] button[data-sna-modal-action="self-update"]');
     await page.waitForFunction(() => {
       const t = document.querySelector('[data-sna-component="toast"]');
-      return t && t.textContent.includes('NanoArena v2.4.0 is already on the latest commit');
+      return t && t.textContent.includes('NanoArena v2.4.1 is already on the latest commit');
     });
     assert.equal(legacyCalls.updates.length, preUpdateCalls + 1, 'Expected /api/extensions/update called once');
 

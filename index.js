@@ -96,6 +96,12 @@ function handleHelperUsage(info) {
   void usageTracker.refreshAccountUsage({ force: false });
 }
 
+function handleArenaHelperUsage(info) {
+  if (!info?.costInfo) return;
+  usageTracker.recordHelperGeneration({ ...info, foldIntoOpenArena: true });
+  void usageTracker.refreshAccountUsage({ force: false });
+}
+
 function refreshLiveContext() {
   const fresh = globalThis.SillyTavern?.getContext?.();
   if (fresh) {
@@ -586,6 +592,7 @@ function handleChatChanged() {
   stitchSheetCtrl?.close?.();
   greetingsSheetCtrl?.close?.();
   usageSheetCtrl?.close?.();
+  usageTracker.finalizeOpenArenaTurn();
   usageTracker.seedExistingChatMessages(state.context);
 
   steeringBarCtrl?.render();
@@ -678,6 +685,7 @@ function bindEventSourceListeners() {
 
   if (eventTypes.USER_MESSAGE_RENDERED) {
     eventSource.on(eventTypes.USER_MESSAGE_RENDERED, () => {
+      usageTracker.finalizeOpenArenaTurn();
       steeringBarCtrl?.clearRestoreOutline?.();
       steeringBarCtrl?.render();
     });
@@ -848,7 +856,7 @@ export async function initNanoArena() {
       settingsUiCtrl?.render();
       if (modalCtrl?.isOpen()) modalCtrl.render();
     },
-    onHelperUsage: handleHelperUsage,
+    onHelperUsage: handleArenaHelperUsage,
     async onPickWinner(runState, candId) {
       const result = await commitArenaWinner({
         runState,
@@ -858,6 +866,7 @@ export async function initNanoArena() {
         openaiMod: state.openaiMod,
         doc: globalThis.document,
       });
+      usageTracker.finalizeOpenArenaTurn();
       state.activeArenaRun = null;
       clearSavedArenaForChat(runState?.chatId ?? getCurrentChatId());
       settingsUiCtrl?.render();
@@ -872,6 +881,7 @@ export async function initNanoArena() {
         donorIds: donors,
         context: state.context,
       });
+      usageTracker.finalizeOpenArenaTurn();
       state.activeArenaRun = null;
       clearSavedArenaForChat(runState?.chatId ?? getCurrentChatId());
       settingsUiCtrl?.render();

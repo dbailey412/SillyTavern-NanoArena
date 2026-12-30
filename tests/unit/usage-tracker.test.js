@@ -47,7 +47,7 @@ function createMemoryStorage() {
 }
 
 test('SSE & non-streaming parsers extract usage including final choices:[] chunk before [DONE]', async () => {
-  assert.equal(EXTENSION_VERSION, '2.4.0');
+  assert.equal(EXTENSION_VERSION, '2.4.1');
 
   // 1. Direct usage-only chunk (`choices: []`)
   const usageOnlyDelta = extractDeltaFromChunk({
@@ -589,4 +589,82 @@ test('Single-model reply deduplication (MESSAGE_RECEIVED + CHARACTER_MESSAGE_REN
   assert.equal(afterRetry.sessionTurns, 2, 'Retrying a card must update the existing Arena turn');
   assert.equal(afterRetry.lastTurn.candidateCount, 3);
   assert.ok(afterRetry.lastTurn.subSavedUsd > afterArena.lastTurn.subSavedUsd);
+
+  // v2.4.1: Swapping a card, running in-Arena Revise, AND rerolling ALL models before picking
+  // a winner must ALL accumulate into that ONE uncommitted Arena turn total (not reset to just 1 batch/card)!
+  await runState.swapCandidateModel(runState.candidates[0].id, 'anthropic/claude-sonnet-4');
+  assert.equal(tracker.getSummary().lastTurn.candidateCount, 4);
+  assert.ok(Math.abs(tracker.getSummary().lastTurn.billedUsd - 0.012) < 1e-10, '2 PAYG Claude runs = $0.012');
+
+  // In-Arena Revise folded into open Arena turn
+  tracker.recordHelperGeneration({
+    helperAction: 'revise',
+    modelId: 'anthropic/claude-sonnet-4',
+    costInfo: {
+      modelId: 'anthropic/claude-sonnet-4',
+      billingMode: 'payg',
+      billedUsd: 0.003,
+      paygEquivalentUsd: 0.003,
+      subSavedUsd: 0,
+      promptTokens: 500,
+      completionTokens: 100,
+      isExactTokens: true,
+      isExactCost: false,
+    },
+    foldIntoOpenArena: true,
+  });
+  assert.equal(tracker.getSummary().sessionTurns, 2, 'In-Arena Revise must fold into open Arena turn');
+  assert.equal(tracker.getSummary().lastTurn.candidateCount, 5);
+  assert.ok(Math.abs(tracker.getSummary().lastTurn.billedUsd - 0.015) < 1e-10);
+
+  // Full-lineup reroll (Run Arena again on same uncommitted turn with skipUserSubmit: true)
+  const { completionPromise: rerollDone } = await launchParallelArenaRun({
+    slots: [
+      { id: 's1b', modelId: 'deepseek/deepseek-v4-flash', presetName: null },
+      { id: 's2b', modelId: 'anthropic/claude-sonnet-4', presetName: null },
+    ],
+    catalogMap,
+    settings: arenaSettings,
+    context: arenaCtx,
+    openaiMod: null,
+    fetchImpl: mockFetch,
+    skipUserSubmit: true,
+    onUpdate(updated, opts) {
+      if (opts?.candidateFinished?.costInfo) {
+        tracker.recordArenaRun(updated);
+      }
+    },
+  });
+  await rerollDone;
+
+  const afterFullReroll = tracker.getSummary();
+  assert.equal(afterFullReroll.sessionTurns, 2, 'Full-lineup reroll before choosing must accumulate into same turn');
+  assert.equal(afterFullReroll.lastTurn.candidateCount, 7, '3 initial/retry + 1 swap + 1 revise + 2 reroll = 7');
+  assert.ok(
+    Math.abs(afterFullReroll.lastTurn.billedUsd - 0.021) < 1e-10,
+    `Expected cumulative $0.021 across all 7 generations before choosing, got ${afterFullReroll.lastTurn.billedUsd}`,
+  );
+
+  // Once user finally chooses a response (`finalizeOpenArenaTurn()`), the next Arena run starts Turn #3!
+  tracker.finalizeOpenArenaTurn();
+  const { completionPromise: nextTurnDone } = await launchParallelArenaRun({
+    slots: [
+      { id: 's1c', modelId: 'deepseek/deepseek-v4-flash', presetName: null },
+      { id: 's2c', modelId: 'anthropic/claude-sonnet-4', presetName: null },
+    ],
+    catalogMap,
+    settings: arenaSettings,
+    context: arenaCtx,
+    openaiMod: null,
+    fetchImpl: mockFetch,
+    skipUserSubmit: true,
+    onUpdate(updated, opts) {
+      if (opts?.candidateFinished?.costInfo) {
+        tracker.recordArenaRun(updated);
+      }
+    },
+  });
+  await nextTurnDone;
+  assert.equal(tracker.getSummary().sessionTurns, 3, 'After choosing a winner, next Arena run starts a new turn');
+  assert.equal(tracker.getSummary().lastTurn.candidateCount, 2);
 });

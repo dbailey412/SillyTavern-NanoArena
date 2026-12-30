@@ -529,8 +529,10 @@ export function createUsageTracker({
   let sessionTurns = 0;
   let recentTurns = [];
 
-  // Map<runId, { turn, attempts: Map<attemptKey, costInfo> }>
+  // Map<runId, { turn, attempts: Map<attemptKey, costInfo>, chatKey: string }>
   const arenaRuns = new Map();
+  let openUncommittedArenaEntry = null;
+  let helperAttemptSeq = 0;
 
   // Deduplication for single-model chat replies (MESSAGE_RECEIVED + CHARACTER_MESSAGE_RENDERED)
   const seenMsgRefs = new WeakMap();
@@ -667,63 +669,7 @@ export function createUsageTracker({
     }
   }
 
-  /**
-   * Record or live-update an aggregated multi-card Parallel Arena turn from `runState`.
-   * Idempotent per candidate attempt (`costInfo.attemptId`), and updates the single Arena
-   * turn entry in place when cards complete, retry, or swap!
-   */
-  function recordArenaRun(runState) {
-    if (!runState || !Array.isArray(runState.candidates)) return null;
-    const runId = String(runState.id || `arena-${runState.startedAt || nowFn()}`);
-
-    const finishedWithCost = runState.candidates.filter(
-      (c) => c && c.costInfo && typeof c.costInfo === 'object',
-    );
-    if (finishedWithCost.length === 0) return null;
-
-    let entry = arenaRuns.get(runId);
-    let isNewTurn = false;
-    if (!entry) {
-      isNewTurn = true;
-      const turn = {
-        kind: 'arena',
-        runId,
-        candidateCount: 0,
-        billingMode: 'sub',
-        billedUsd: 0,
-        paygEquivalentUsd: 0,
-        subSavedUsd: 0,
-        promptTokens: 0,
-        completionTokens: 0,
-        isExactTokens: true,
-        isExactCost: true,
-        models: [],
-        timestamp: nowFn(),
-      };
-      entry = { turn, attempts: new Map() };
-      arenaRuns.set(runId, entry);
-      sessionTurns += 1;
-      pushRecentTurn(turn);
-    }
-
-    let changed = isNewTurn;
-    for (const cand of finishedWithCost) {
-      const ci = cand.costInfo;
-      const attemptKey =
-        ci.attemptId || `${cand.id}:${cand.modelId}:${cand.finishedAt || cand.content?.length || 0}`;
-      if (!entry.attempts.has(attemptKey)) {
-        entry.attempts.set(attemptKey, {
-          ...ci,
-          candId: cand.id,
-          modelId: cand.modelId,
-          modelName: cand.modelName || cand.modelId,
-        });
-        changed = true;
-      }
-    }
-
-    if (!changed) return entry.turn;
-
+  function recomputeArenaEntryTotals(entry) {
     const prevBilled = entry.turn.billedUsd;
     const prevSaved = entry.turn.subSavedUsd;
 
@@ -766,7 +712,6 @@ export function createUsageTracker({
     sessionBilledUsd = Math.max(0, sessionBilledUsd + (totalBilled - prevBilled));
     sessionSubSavedUsd = Math.max(0, sessionSubSavedUsd + (totalSubSaved - prevSaved));
 
-    // Move updated Arena turn to top of recentTurns / lastTurn if still active or retried
     const existingIdx = recentTurns.indexOf(entry.turn);
     if (existingIdx > 0) {
       recentTurns.splice(existingIdx, 1);
@@ -780,8 +725,84 @@ export function createUsageTracker({
     return entry.turn;
   }
 
+  function finalizeOpenArenaTurn() {
+    openUncommittedArenaEntry = null;
+  }
+
   /**
-   * Record a Revise or Expand helper generation turn (`kind: 'helper'`).
+   * Record or live-update an aggregated multi-card Parallel Arena turn from `runState`.
+   * Accumulates ALL generations before the user picks a winner — including single-card
+   * retries, single-card model swaps, in-Arena revisions, and full-lineup rerolls on
+   * the same uncommitted turn!
+   */
+  function recordArenaRun(runState) {
+    if (!runState || !Array.isArray(runState.candidates)) return null;
+    const runId = String(runState.id || `arena-${runState.startedAt || nowFn()}`);
+    const chatKey = String(runState.chatId ?? '__default__');
+
+    const finishedWithCost = runState.candidates.filter(
+      (c) => c && c.costInfo && typeof c.costInfo === 'object',
+    );
+    if (finishedWithCost.length === 0) return null;
+
+    let entry = arenaRuns.get(runId);
+    let isNewTurn = false;
+    if (!entry) {
+      if (
+        !runState.submittedUserMessage &&
+        openUncommittedArenaEntry &&
+        openUncommittedArenaEntry.chatKey === chatKey
+      ) {
+        entry = openUncommittedArenaEntry;
+        arenaRuns.set(runId, entry);
+      } else {
+        isNewTurn = true;
+        const turn = {
+          kind: 'arena',
+          runId,
+          candidateCount: 0,
+          billingMode: 'sub',
+          billedUsd: 0,
+          paygEquivalentUsd: 0,
+          subSavedUsd: 0,
+          promptTokens: 0,
+          completionTokens: 0,
+          isExactTokens: true,
+          isExactCost: true,
+          models: [],
+          timestamp: nowFn(),
+        };
+        entry = { turn, attempts: new Map(), chatKey };
+        arenaRuns.set(runId, entry);
+        openUncommittedArenaEntry = entry;
+        sessionTurns += 1;
+        pushRecentTurn(turn);
+      }
+    }
+
+    let changed = isNewTurn;
+    for (const cand of finishedWithCost) {
+      const ci = cand.costInfo;
+      const attemptKey =
+        ci.attemptId || `${cand.id}:${cand.modelId}:${cand.finishedAt || cand.content?.length || 0}`;
+      if (!entry.attempts.has(attemptKey)) {
+        entry.attempts.set(attemptKey, {
+          ...ci,
+          candId: cand.id,
+          modelId: cand.modelId,
+          modelName: cand.modelName || cand.modelId,
+        });
+        changed = true;
+      }
+    }
+
+    if (!changed) return entry.turn;
+    return recomputeArenaEntryTotals(entry);
+  }
+
+  /**
+   * Record a Revise or Expand helper generation turn (`kind: 'helper'`), or fold an
+   * in-Arena candidate revision directly into the open uncommitted Arena turn total.
    */
   function recordHelperGeneration({
     helperAction = 'revise',
@@ -789,8 +810,20 @@ export function createUsageTracker({
     modelName = '',
     costInfo = null,
     timestamp = nowFn(),
+    foldIntoOpenArena = false,
   } = {}) {
     if (!costInfo || typeof costInfo !== 'object') return null;
+
+    if (foldIntoOpenArena && openUncommittedArenaEntry) {
+      helperAttemptSeq += 1;
+      const resolvedModelId = modelId || costInfo.modelId || '';
+      openUncommittedArenaEntry.attempts.set(`helper-${helperAction}-${nowFn()}-${helperAttemptSeq}`, {
+        ...costInfo,
+        modelId: resolvedModelId,
+        modelName: modelName || costInfo.modelName || resolvedModelId,
+      });
+      return recomputeArenaEntryTotals(openUncommittedArenaEntry);
+    }
 
     const turn = {
       kind: 'helper',
@@ -930,6 +963,7 @@ export function createUsageTracker({
       timestamp: nowFn(),
     };
 
+    openUncommittedArenaEntry = null;
     sessionTurns += 1;
     sessionBilledUsd += turn.billedUsd;
     sessionSubSavedUsd += turn.subSavedUsd;
@@ -1058,6 +1092,7 @@ export function createUsageTracker({
     sessionTurns = 0;
     recentTurns = [];
     arenaRuns.clear();
+    openUncommittedArenaEntry = null;
     notify();
   }
 
@@ -1093,6 +1128,7 @@ export function createUsageTracker({
     recordArenaRun,
     recordHelperGeneration,
     recordSingleModelChatMessage,
+    finalizeOpenArenaTurn,
     seedExistingChatMessages,
     refreshAccountUsage,
     resetSession,
