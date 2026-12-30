@@ -1413,7 +1413,7 @@ async function runSmokeTest() {
     await page.click('[data-sna-component="curator-modal"] button[data-sna-modal-action="self-update"]');
     await page.waitForFunction(() => {
       const t = document.querySelector('[data-sna-component="toast"]');
-      return t && t.textContent.includes('NanoArena v2.3.1 is already on the latest commit');
+      return t && t.textContent.includes('NanoArena v2.3.2 is already on the latest commit');
     });
     assert.equal(legacyCalls.updates.length, preUpdateCalls + 1, 'Expected /api/extensions/update called once');
 
@@ -1877,6 +1877,144 @@ async function runSmokeTest() {
     assert.equal(await page.textContent('[data-sna-role="steer-greetings-pill"]'), '📖 1/3');
     const afterUndoLen = await page.evaluate(() => window.SillyTavern.getContext().chat.length);
     assert.equal(afterUndoLen, preSceneChatLen, 'Undo must remove both Scene 2 greeting and paired transition beat');
+
+    // 12h. v2.3.2 NanoBar Horizontal Scroll Swipe Isolation:
+    // Mount SillyTavern's exact `swiped-events.js` + `RossAscends-mods.js` document gesture listeners:
+    // 1) Scrolling horizontally on the NanoBar (or #send_form) must trigger ZERO message/greeting swipes and ZERO accidental button taps.
+    // 2) Swiping horizontally ABOVE the bar (inside #chat) MUST still trigger SillyTavern's message swipe normally!
+    const swipeIsolationCheck = await page.evaluate(() => {
+      let hostMessageSwipes = 0;
+      let startEl = null;
+      let xDown = null;
+      let yDown = null;
+
+      function getNearestAttr(el, attr, defVal) {
+        while (el && el !== document.documentElement) {
+          const val = el.getAttribute?.(attr);
+          if (val) return val;
+          el = el.parentNode;
+        }
+        return defVal;
+      }
+
+      const onDocTouchStart = (e) => {
+        if (getNearestAttr(e.target, 'data-swipe-ignore', 'false') === 'true') return;
+        startEl = e.target;
+        xDown = e.touches?.[0]?.clientX ?? null;
+        yDown = e.touches?.[0]?.clientY ?? null;
+      };
+      const onDocTouchEnd = (e) => {
+        if (!startEl || startEl !== e.target || xDown === null || yDown === null) return;
+        const endX = e.changedTouches?.[0]?.clientX ?? xDown;
+        const endY = e.changedTouches?.[0]?.clientY ?? yDown;
+        const dx = xDown - endX;
+        const dy = yDown - endY;
+        if (Math.abs(dx) > Math.abs(dy) && Math.abs(dx) > 20) {
+          const type = dx > 0 ? 'swiped-left' : 'swiped-right';
+          startEl.dispatchEvent(new CustomEvent(type, { bubbles: true, cancelable: true }));
+        }
+        startEl = null;
+        xDown = null;
+        yDown = null;
+      };
+      const onRossSwipe = (e) => {
+        if (e.target?.closest?.('#sheld')) {
+          hostMessageSwipes += 1;
+        }
+      };
+
+      document.addEventListener('touchstart', onDocTouchStart, false);
+      document.addEventListener('touchend', onDocTouchEnd, false);
+      document.addEventListener('swiped-left', onRossSwipe, false);
+      document.addEventListener('swiped-right', onRossSwipe, false);
+
+      function fireHorizontalTouchSwipe(targetEl, startX, endX, y = 800, fireSyntheticClick = false) {
+        const mkTouch = (cx) => ({ clientX: cx, clientY: y });
+        const ts = new Event('touchstart', { bubbles: true, cancelable: true });
+        Object.defineProperty(ts, 'touches', { value: [mkTouch(startX)] });
+        Object.defineProperty(ts, 'changedTouches', { value: [mkTouch(startX)] });
+        targetEl.dispatchEvent(ts);
+
+        const tm = new Event('touchmove', { bubbles: true, cancelable: true });
+        Object.defineProperty(tm, 'touches', { value: [mkTouch(endX)] });
+        Object.defineProperty(tm, 'changedTouches', { value: [mkTouch(endX)] });
+        targetEl.dispatchEvent(tm);
+
+        const te = new Event('touchend', { bubbles: true, cancelable: true });
+        Object.defineProperty(te, 'touches', { value: [] });
+        Object.defineProperty(te, 'changedTouches', { value: [mkTouch(endX)] });
+        targetEl.dispatchEvent(te);
+
+        if (fireSyntheticClick) {
+          targetEl.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+        }
+      }
+
+      try {
+        const greetPill = document.querySelector('[data-sna-role="steer-greetings-pill"]');
+        const regenPill = document.querySelector('[data-sna-steer-action="regen"]');
+        const sendForm = document.getElementById('send_form');
+        const chatMes = document.querySelector('#chat .mes') || document.getElementById('chat');
+
+        // A. Horizontal scroll drag starting right on 📖 1/3 and 👈 Regen (even with a synthetic post-drag click!)
+        fireHorizontalTouchSwipe(greetPill, 180, 70, 800, true);
+        fireHorizontalTouchSwipe(regenPill, 80, 200, 800, true);
+        // B. Even if swiped-left were dispatched directly inside #send_form / NanoBar, RossAscends-mods must NOT receive it
+        greetPill.dispatchEvent(new CustomEvent('swiped-left', { bubbles: true, cancelable: true }));
+        sendForm.dispatchEvent(new CustomEvent('swiped-right', { bubbles: true, cancelable: true }));
+
+        const swipesFromBar = hostMessageSwipes;
+        const greetSheetOpenedByDrag = !document
+          .querySelector('[data-sna-component="greetings-sheet"]')
+          ?.classList.contains('sna-hidden');
+        const regenMenuOpenedByDrag = Boolean(
+          document.querySelector('[data-sna-role="regen-chooser"]'),
+        );
+
+        // C. Horizontal swipe ABOVE the bar inside #chat MUST still reach RossAscends-mods normally!
+        fireHorizontalTouchSwipe(chatMes, 260, 120, 350, false);
+        const swipesAfterChatGesture = hostMessageSwipes;
+
+        return {
+          swipesFromBar,
+          greetSheetOpenedByDrag,
+          regenMenuOpenedByDrag,
+          swipesAfterChatGesture,
+          barIgnoreAttr: document
+            .querySelector('[data-sna-component="steering-bar"]')
+            ?.getAttribute('data-swipe-ignore'),
+          pillIgnoreAttr: greetPill?.getAttribute('data-swipe-ignore'),
+        };
+      } finally {
+        document.removeEventListener('touchstart', onDocTouchStart, false);
+        document.removeEventListener('touchend', onDocTouchEnd, false);
+        document.removeEventListener('swiped-left', onRossSwipe, false);
+        document.removeEventListener('swiped-right', onRossSwipe, false);
+      }
+    });
+
+    assert.equal(swipeIsolationCheck.barIgnoreAttr, 'true');
+    assert.equal(swipeIsolationCheck.pillIgnoreAttr, 'true');
+    assert.equal(
+      swipeIsolationCheck.swipesFromBar,
+      0,
+      'Scrolling NanoBar or swiping inside #send_form must trigger 0 greeting/reply swipes',
+    );
+    assert.equal(
+      swipeIsolationCheck.greetSheetOpenedByDrag,
+      false,
+      'Dragging horizontally across 📖 1/3 must not open Scenes sheet',
+    );
+    assert.equal(
+      swipeIsolationCheck.regenMenuOpenedByDrag,
+      false,
+      'Dragging horizontally across 👈 Regen must not trigger Regen menu',
+    );
+    assert.equal(
+      swipeIsolationCheck.swipesAfterChatGesture,
+      1,
+      'Swiping ABOVE the NanoBar in #chat must still trigger SillyTavern message swipes normally',
+    );
 
     // 13. CRITICAL: Verify ZERO unauthorized custom elements were ever inserted inside #chat OR #sheld!
     const finalDomSafety = await page.evaluate(() => ({

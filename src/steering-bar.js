@@ -17,6 +17,8 @@ function escapeHtml(str) {
 }
 
 const POV_CYCLE = ['1st', '2nd', '3rd'];
+const STEER_DRAG_THRESHOLD_PX = 8;
+const swipeGuardedSendForms = new WeakSet();
 
 /**
  * Compact collapsible Composer Steering Bar mounted cleanly inside `#send_form`
@@ -38,6 +40,23 @@ export function createSteeringBarController({
   let isExpanding = false;
   let expandAbortController = null;
   let savedOutlineForRestore = null;
+  let touchStartX = null;
+  let touchStartY = null;
+  let didDragDuringTouch = false;
+  let suppressClickUntil = 0;
+
+  function bindSendFormSwipeShield(sendForm) {
+    if (!sendForm || swipeGuardedSendForms.has(sendForm)) return;
+    swipeGuardedSendForms.add(sendForm);
+    // Block SillyTavern RossAscends-mods `swiped-left`/`swiped-right` from firing anywhere
+    // inside `#send_form` (which lives inside `#sheld`), so message/greeting swipes require
+    // swiping ABOVE the composer bar in `#chat`.
+    for (const swipeEvt of ['swiped', 'swiped-left', 'swiped-right']) {
+      sendForm.addEventListener(swipeEvt, (event) => {
+        event.stopPropagation();
+      });
+    }
+  }
 
   function ensureMounted() {
     const sendForm = doc?.getElementById?.('send_form');
@@ -48,20 +67,79 @@ export function createSteeringBarController({
       return null;
     }
 
+    bindSendFormSwipeShield(sendForm);
+
     const existing = sendForm.querySelector('[data-sna-component="steering-bar"]');
     if (existing) {
       barEl = existing;
+      barEl.setAttribute('data-swipe-ignore', 'true');
       return barEl;
     }
 
     barEl = doc.createElement('div');
     barEl.className = 'sna-steering-bar';
     barEl.setAttribute('data-sna-component', 'steering-bar');
+    barEl.setAttribute('data-swipe-ignore', 'true');
 
     // Mount cleanly at the top inside #send_form (zero #sheld / #chat sibling mutations!)
     sendForm.prepend(barEl);
 
+    // Isolate horizontal NanoBar scrolling from SillyTavern's `swiped-events.js` (`document`
+    // bubbling touch listeners) while keeping `{ passive: true }` so native scroll stays 60/120fps.
+    barEl.addEventListener(
+      'touchstart',
+      (event) => {
+        const t = event.touches?.[0] || event.changedTouches?.[0];
+        touchStartX = t ? t.clientX : null;
+        touchStartY = t ? t.clientY : null;
+        didDragDuringTouch = false;
+        event.stopPropagation();
+      },
+      { passive: true },
+    );
+
+    barEl.addEventListener(
+      'touchmove',
+      (event) => {
+        const t = event.touches?.[0] || event.changedTouches?.[0];
+        if (t && touchStartX !== null && touchStartY !== null) {
+          const dist = Math.hypot(t.clientX - touchStartX, t.clientY - touchStartY);
+          if (dist > STEER_DRAG_THRESHOLD_PX) {
+            didDragDuringTouch = true;
+            suppressClickUntil = Date.now() + 400;
+          }
+        }
+        event.stopPropagation();
+      },
+      { passive: true },
+    );
+
+    const onTouchFinish = (event) => {
+      if (didDragDuringTouch) {
+        suppressClickUntil = Date.now() + 400;
+      }
+      touchStartX = null;
+      touchStartY = null;
+      didDragDuringTouch = false;
+      event.stopPropagation();
+    };
+    barEl.addEventListener('touchend', onTouchFinish, { passive: true });
+    barEl.addEventListener('touchcancel', onTouchFinish, { passive: true });
+
+    for (const swipeEvt of ['swiped', 'swiped-left', 'swiped-right', 'swiped-up', 'swiped-down']) {
+      barEl.addEventListener(swipeEvt, (event) => {
+        event.stopPropagation();
+        event.stopImmediatePropagation();
+      });
+    }
+
     barEl.addEventListener('click', async (event) => {
+      if (Date.now() < suppressClickUntil) {
+        suppressClickUntil = 0;
+        event.preventDefault();
+        event.stopPropagation();
+        return;
+      }
       const btn = event.target.closest('button[data-sna-steer-action]');
       if (!btn) return;
       event.preventDefault();
@@ -468,6 +546,11 @@ export function createSteeringBarController({
           : ''
       }
     `;
+
+    root.setAttribute('data-swipe-ignore', 'true');
+    for (const el of root.querySelectorAll('*')) {
+      el.setAttribute('data-swipe-ignore', 'true');
+    }
   }
 
   return {
