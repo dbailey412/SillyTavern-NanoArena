@@ -962,5 +962,65 @@ test('HTTP 501 on /api/sd/nanogpt/generate falls back to NanoGPT direct OpenAI i
   );
 });
 
+test('v2.5.2 sanitizeMessagesMediaForModel strips image_url for vision:false models, assistant turns on DeepSeek v4.1, and live media_inlining:false retries', async () => {
+  const { sanitizeMessagesMediaForModel } = await import('../../src/preset-assembler.js');
+
+  const multimodalMessages = [
+    { role: 'system', content: 'Stay in character.' },
+    {
+      role: 'assistant',
+      content: [
+        { type: 'text', text: 'She leaned against the doorframe.' },
+        { type: 'image_url', image_url: { url: 'data:image/png;base64,AAA', detail: 'high' } },
+      ],
+    },
+    {
+      role: 'user',
+      content: [
+        { type: 'text', text: 'Look at this map.' },
+        { type: 'image_url', image_url: { url: 'data:image/png;base64,BBB', detail: 'high' } },
+      ],
+    },
+  ];
+
+  // 1) Kimi K2.6 / Gemini Helium (vision: true) keep inline images intact
+  const kimiMsgs = sanitizeMessagesMediaForModel(multimodalMessages, {
+    modelId: 'moonshotai/kimi-k2.6',
+    modelMeta: { capabilities: { vision: true } },
+    baseSettings: { media_inlining: true },
+  });
+  assert.equal(Array.isArray(kimiMsgs[1].content), true);
+  assert.equal(kimiMsgs[1].content.length, 2);
+  assert.equal(kimiMsgs[2].content.length, 2);
+
+  // 2) GLM 5.2 & DealignAI DeepSeek V4.1 (vision: false) strip image_url and collapse to plain string
+  const glmMsgs = sanitizeMessagesMediaForModel(multimodalMessages, {
+    modelId: 'z-ai/glm-5.2',
+    modelMeta: { capabilities: { vision: false } },
+    baseSettings: { media_inlining: true },
+  });
+  assert.equal(glmMsgs[1].content, 'She leaned against the doorframe.');
+  assert.equal(glmMsgs[2].content, 'Look at this map.');
+
+  // 3) Vision-capable DeepSeek V4.1 strips assistant-role image_url (from 🎨 Img) while preserving user-role image_url
+  const dsVisionMsgs = sanitizeMessagesMediaForModel(multimodalMessages, {
+    modelId: 'deepseek/deepseek-v4.1-flash-1214-uncensored',
+    modelMeta: { capabilities: { vision: true } },
+    baseSettings: { media_inlining: true },
+  });
+  assert.equal(dsVisionMsgs[1].content, 'She leaned against the doorframe.');
+  assert.equal(Array.isArray(dsVisionMsgs[2].content), true);
+  assert.equal(dsVisionMsgs[2].content.length, 2);
+
+  // 4) Unchecking Send inline media (media_inlining: false) strips cached baselineMessages on Retry Same
+  const retryMsgs = sanitizeMessagesMediaForModel(multimodalMessages, {
+    modelId: 'moonshotai/kimi-k2.6',
+    modelMeta: { capabilities: { vision: true } },
+    baseSettings: { media_inlining: false },
+  });
+  assert.equal(retryMsgs[1].content, 'She leaned against the doorframe.');
+  assert.equal(retryMsgs[2].content, 'Look at this map.');
+});
+
 
 

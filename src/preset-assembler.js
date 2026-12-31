@@ -70,6 +70,104 @@ export function sanitizeOpenAiMessages(raw) {
   return cleaned;
 }
 
+const IMAGE_PART_TYPES = new Set(['image_url', 'input_image', 'image']);
+const VIDEO_PART_TYPES = new Set(['video_url', 'input_video', 'video']);
+const AUDIO_PART_TYPES = new Set(['input_audio', 'audio_url', 'audio']);
+
+/**
+ * Strip unsupported multimodal content blocks (`image_url`, `video_url`, `input_audio`)
+ * per Arena slot so mixed Vision + Non-Vision lineups work seamlessly when "Send inline media"
+ * is enabled (and `Retry Same` / `Swap` immediately honor live `media_inlining` toggles).
+ * Also fixes SillyTavern's upstream DeepSeek filter (which missed `v4.1-flash`) by stripping
+ * `image_url` parts from `system`/`assistant` turns on all DeepSeek models.
+ */
+export function sanitizeMessagesMediaForModel(
+  messages,
+  { modelId = '', modelMeta = null, baseSettings = null } = {},
+) {
+  if (!Array.isArray(messages) || messages.length === 0) return messages;
+
+  const mediaInliningOff = baseSettings?.media_inlining === false;
+  const caps =
+    modelMeta?.capabilities && typeof modelMeta.capabilities === 'object'
+      ? modelMeta.capabilities
+      : null;
+
+  const visionUnsupported = mediaInliningOff || caps?.vision === false;
+  const videoUnsupported = mediaInliningOff || caps?.video_input === false;
+  const audioUnsupported = mediaInliningOff || caps?.audio_input === false;
+  const isDeepSeekModel = /deepseek/i.test(String(modelId || ''));
+
+  if (!visionUnsupported && !videoUnsupported && !audioUnsupported && !isDeepSeekModel) {
+    return messages;
+  }
+
+  let mutated = false;
+  const out = [];
+
+  for (const msg of messages) {
+    if (!msg || typeof msg !== 'object' || !Array.isArray(msg.content)) {
+      out.push(msg);
+      continue;
+    }
+
+    const stripImagesHere =
+      visionUnsupported ||
+      (isDeepSeekModel && (msg.role === 'system' || msg.role === 'assistant'));
+
+    let droppedAny = false;
+    const kept = [];
+    for (const part of msg.content) {
+      const pType = typeof part?.type === 'string' ? part.type.toLowerCase() : '';
+      if (
+        (stripImagesHere && IMAGE_PART_TYPES.has(pType)) ||
+        (videoUnsupported && VIDEO_PART_TYPES.has(pType)) ||
+        (audioUnsupported && AUDIO_PART_TYPES.has(pType))
+      ) {
+        droppedAny = true;
+        continue;
+      }
+      kept.push(part);
+    }
+
+    if (!droppedAny) {
+      out.push(msg);
+      continue;
+    }
+
+    mutated = true;
+    if (kept.length === 0) {
+      if (msg.tool_calls) {
+        out.push({ ...msg, content: '' });
+      }
+      continue;
+    }
+
+    const allPlainTextParts = kept.every(
+      (part) =>
+        typeof part === 'string' ||
+        (part &&
+          typeof part === 'object' &&
+          part.type === 'text' &&
+          typeof part.text === 'string'),
+    );
+
+    if (allPlainTextParts) {
+      const joined = kept
+        .map((part) => (typeof part === 'string' ? part : part.text))
+        .join('\n');
+      if (!joined.trim() && !msg.tool_calls) {
+        continue;
+      }
+      out.push({ ...msg, content: joined });
+    } else {
+      out.push({ ...msg, content: kept });
+    }
+  }
+
+  return mutated && out.length > 0 ? out : mutated ? [] : messages;
+}
+
 /**
  * Resolve the text of the trailing non-system assistant message in `context.chat` when rerolling.
  */

@@ -8,6 +8,7 @@ import {
   getActivePresetName,
   getPresetObject,
   getTrailingAssistantChatText,
+  sanitizeMessagesMediaForModel,
   sanitizeOpenAiMessages,
   stripTrailingAssistantReply,
 } from './preset-assembler.js';
@@ -842,6 +843,16 @@ export async function executeArenaCandidateSlot({
       baseSettings: compiled.slotSettings || baseOai,
       reasoningInfo: reasoningGuard.info,
     });
+    if (Array.isArray(payload?.messages)) {
+      const mediaSafeMessages = sanitizeMessagesMediaForModel(payload.messages, {
+        modelId: cand.modelId,
+        modelMeta,
+        baseSettings: compiled.slotSettings || baseOai,
+      });
+      if (mediaSafeMessages !== payload.messages && mediaSafeMessages.length > 0) {
+        payload = { ...payload, messages: mediaSafeMessages };
+      }
+    }
     lastCompiledPayload = payload;
 
     // Keep displayed sampler badge/overrides strictly synchronized with post-guard wire payload!
