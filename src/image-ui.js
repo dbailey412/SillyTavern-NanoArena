@@ -53,6 +53,7 @@ export function createImageStudioSheetController({
   let refOnlyFilter = false;
   let searchQuery = '';
   let promptDraft = '';
+  let lastSheetBackedDraft = '';
   let negativeDraft = '';
   let draftSourceNote = '';
   let isDraftingPrompt = false;
@@ -783,6 +784,7 @@ export function createImageStudioSheetController({
       });
 
       promptDraft = drafted.prompt;
+      lastSheetBackedDraft = cardVisualSheet ? String(drafted.prompt || '').trim() : '';
       draftSourceNote = drafted.usedHelper
         ? '✨ Drafted via $0 Sub Helper'
         : '✨ Drafted from scene locally ($0)';
@@ -856,6 +858,10 @@ export function createImageStudioSheetController({
         cardVisualSheet = sheetRes.sheetText || '';
       }
 
+      let promptAlreadyIncludesCardSheet = Boolean(
+        cardVisualSheet && promptText && promptText === lastSheetBackedDraft,
+      );
+
       if (!promptText) {
         const drafted = await buildImageScenePrompt({
           context: freshCtx,
@@ -869,6 +875,8 @@ export function createImageStudioSheetController({
         });
         promptText = drafted.prompt;
         promptDraft = promptText;
+        lastSheetBackedDraft = cardVisualSheet ? String(promptText || '').trim() : '';
+        promptAlreadyIncludesCardSheet = Boolean(cardVisualSheet);
         draftSourceNote = drafted.usedHelper
           ? '✨ Auto-drafted via $0 Sub Helper'
           : '✨ Auto-drafted from scene ($0)';
@@ -885,6 +893,7 @@ export function createImageStudioSheetController({
         useCardArtReference: useCardArt,
         refImageUrl: refUrl,
         cardVisualSheet,
+        promptAlreadyIncludesCardSheet,
         usageApiKey: usageTracker?.getApiKey?.() || '',
         context: freshCtx,
         targetChatId: lockedChatId,

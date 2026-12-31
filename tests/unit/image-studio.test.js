@@ -1022,5 +1022,80 @@ test('v2.5.2 sanitizeMessagesMediaForModel strips image_url for vision:false mod
   assert.equal(retryMsgs[2].content, 'Look at this map.');
 });
 
+test('v2.5.3 excludes classic 1-seedImage SDXL/Pony/Illustrious img2img checkpoints from 📸 Ref and adds Pony/Illustrious quality headers without re-appending multi-character card sheets', async () => {
+  // 1) Classic SDXL/Pony/Illustrious checkpoints with image_to_image:true & max_input_images:1 must NOT get supportsReferenceImage:true
+  const ponyRaw = {
+    id: '2dn-pony-v2',
+    name: '2DN Pony v2',
+    architecture: { modality: 'text+image->image', input_modalities: ['text', 'image'], output_modalities: ['image'] },
+    capabilities: { image_generation: true, image_to_image: true, nsfw: true },
+    supported_parameters: { resolutions: ['1024x1408'], max_input_images: 1 },
+  };
+  const illusRaw = {
+    id: 'wai-illustrious-sdxl',
+    name: 'WAI Illustrious SDXL',
+    architecture: { modality: 'text+image->image', input_modalities: ['text', 'image'], output_modalities: ['image'] },
+    capabilities: { image_generation: true, image_to_image: true, nsfw: true },
+    supported_parameters: { resolutions: ['1024x1408'], max_input_images: 1 },
+  };
+  assert.deepEqual(detectReferenceCapability(ponyRaw), {
+    supportsReferenceImage: false,
+    requiresReferenceImage: false,
+  });
+  assert.deepEqual(detectReferenceCapability(illusRaw), {
+    supportsReferenceImage: false,
+    requiresReferenceImage: false,
+  });
+
+  // 2) Running 2dn-pony-v2 & wai-illustrious-sdxl with useCardArtReference:true routes to Text-to-Image (NOT /api/v1/images img2img!)
+  //    with score_9 / masterpiece headers + default negatives, and respects promptAlreadyIncludesCardSheet:true
+  const calls = [];
+  const fakeFetch = async (url, init = {}) => {
+    const body = init.body ? JSON.parse(init.body) : {};
+    calls.push({ url: String(url), body });
+    if (String(url) === '/api/sd/nanogpt/generate') {
+      return new Response(JSON.stringify({ error: 'Not implemented' }), {
+        status: 501,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    return new Response(JSON.stringify({ data: [{ b64_json: 'UE9OWV9QTkc=' }] }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  };
+
+  const catalogMap = new Map([
+    ['2dn-pony-v2', { id: '2dn-pony-v2', name: '2DN Pony v2', tier: 'payg', supportsReferenceImage: false, minPaygUsd: 0.0051 }],
+    ['wai-illustrious-sdxl', { id: 'wai-illustrious-sdxl', name: 'WAI Illustrious SDXL', tier: 'payg', supportsReferenceImage: false, minPaygUsd: 0.0051 }],
+  ]);
+
+  const run = await runParallelImageArena({
+    modelIds: ['2dn-pony-v2', 'wai-illustrious-sdxl'],
+    imageCatalogMap: catalogMap,
+    prompt: 'Anime illustration, classroom 3-B, pink-haired Vicky and blonde Lola on a desk.',
+    useCardArtReference: true,
+    refImageUrl: 'https://cdn.example.com/your-bullies-3girls.png',
+    cardVisualSheet: 'Three girls standing together: pink-haired Vicky, blonde Lola, and dark-haired Raven.',
+    promptAlreadyIncludesCardSheet: true,
+    usageApiKey: 'sk-local-test',
+    fetchImpl: fakeFetch,
+  });
+
+  assert.equal(run.slots[0].status, 'done');
+  assert.equal(run.slots[1].status, 'done');
+  // Never hit /api/v1/images with input_references!
+  assert.equal(calls.some((c) => c.url === 'https://nano-gpt.com/api/v1/images'), false);
+  const directGenCalls = calls.filter((c) => c.url === 'https://nano-gpt.com/api/v1/images/generations');
+  assert.equal(directGenCalls.length, 2);
+
+  const ponyGen = directGenCalls.find((c) => c.body.model === '2dn-pony-v2');
+  const illusGen = directGenCalls.find((c) => c.body.model === 'wai-illustrious-sdxl');
+  assert.ok(ponyGen.body.prompt.startsWith('score_9, score_8_up, score_7_up, '));
+  assert.ok(ponyGen.body.negative_prompt.includes('score_4'));
+  assert.equal(ponyGen.body.prompt.includes('dark-haired Raven'), false, 'Must not re-append 3-girl card cover sheet');
+  assert.ok(illusGen.body.prompt.startsWith('masterpiece, best quality, very aesthetic, '));
+});
+
 
 

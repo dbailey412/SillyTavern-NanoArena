@@ -7,7 +7,7 @@ import {
 } from './constants.js';
 import { deriveDisplayName } from './catalog.js';
 
-const IMAGE_CATALOG_CACHE_VERSION = 1;
+const IMAGE_CATALOG_CACHE_VERSION = 2;
 
 const UTILITY_NON_GEN_RE =
   /(?:^|[\/\-_.:])(upscale|upscaler|rmbg|remove-?bg|background-?remov(?:al|er)?|remove-?text|birefnet|sam-?[23]|sam[23]|segment(?:er|ation)?|depth-?pro|depth-?anything|marigold|denoise|denoiser|super-?focus|restore|restoration|layer-?decomposition|image-?to-?material|image-?sr|super-?res(?:olution)?|cropper|matting|remove-?watermark|dewatermark|ocr|captioner|vectoriz(?:e|er)|coloriz(?:e|er))(?:$|[\/\-_.:0-9])/i;
@@ -29,7 +29,10 @@ const UTILITY_TAG_SET = new Set([
 ]);
 
 const CREATIVE_REF_MODEL_RE =
-  /(?:flux-?pulid|pulid|ideogram-?character|qwen-?edit|flux-?3(?:\.\d+)?|gpt-?image|seedream|nano-?banana|instant-?id)/i;
+  /(?:flux-?pulid|pulid|ideogram-?character|flux-?kontext|qwen-?edit|flux-?3(?:\.\d+)?|gpt-?image|seedream|nano-?banana|instant-?id|(?:^|[\/\-_])edit(?:$|[\/\-_]))/i;
+
+const CLASSIC_IMG2IMG_ONLY_RE =
+  /(?:^|[\/\-_.:])(pony|illustrious|sdxl|animagine|aniflatmix|juggernaut|realvis|pixelwave|atomix|cyberrealistic|crystal-?clear|hassaku|artiwaifu|miusmius|stable-?diffusion|custom-?civitai|z-?image-?base|z-?image-?turbo-?image-?to-?image|flux-?dev-?image-?to-?image|flux-?lora\/inpainting)(?:$|[\/\-_.:0-9])|^persona:/i;
 
 const REQUIRES_REF_MODEL_RE =
   /(?:flux-?pulid|pulid|ideogram-?character|qwen-?edit|image-to-image|img2img|instant-?id|face-?swap)/i;
@@ -225,20 +228,27 @@ export function detectReferenceCapability(rawModel) {
     return { supportsReferenceImage: false, requiresReferenceImage: false };
   }
   const id = String(rawModel.id || '').trim();
+  const name = String(rawModel.name || '').trim();
   const tags = Array.isArray(rawModel.tags)
     ? rawModel.tags.map((t) => String(t || '').toLowerCase().trim())
-    : [];
-  const inMods = Array.isArray(rawModel.architecture?.input_modalities)
-    ? rawModel.architecture.input_modalities.map((m) => String(m || '').toLowerCase())
     : [];
   const modality = String(rawModel.architecture?.modality || '').toLowerCase().trim();
   const maxInputImages = Number(rawModel.supported_parameters?.max_input_images || 0);
 
+  // Classic SDXL / Pony / Illustrious checkpoints expose a single `seedImage` for old-school
+  // pixel-denoising `img2img` (which traces the card portrait pose 1:1 instead of generating
+  // a new scene). Route them through Path A ($0 Vision Sheet + Text-to-Image) instead!
+  const isClassicImg2ImgOnly =
+    (CLASSIC_IMG2IMG_ONLY_RE.test(id) || CLASSIC_IMG2IMG_ONLY_RE.test(name)) &&
+    !CREATIVE_REF_MODEL_RE.test(id) &&
+    !CREATIVE_REF_MODEL_RE.test(name);
+
   const supportsReferenceImage = Boolean(
-    rawModel.capabilities?.image_to_image === true ||
-      inMods.includes('image') ||
-      maxInputImages > 0 ||
-      CREATIVE_REF_MODEL_RE.test(id),
+    !isClassicImg2ImgOnly &&
+      (maxInputImages >= 2 ||
+        CREATIVE_REF_MODEL_RE.test(id) ||
+        CREATIVE_REF_MODEL_RE.test(name) ||
+        modality === 'image->image'),
   );
 
   if (!supportsReferenceImage) {

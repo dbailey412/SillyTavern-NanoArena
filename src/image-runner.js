@@ -600,8 +600,9 @@ export async function buildImageScenePrompt({
         'You write concise, vivid visual prompts for AI image generation from roleplay scenes.',
         'Rules:',
         '1. Describe ONE single visual frame depicting the latest scene: subject appearance, pose, facial expression, clothing, environment, lighting, camera framing, and atmosphere.',
-        '2. Keep under 95 words in a single dense paragraph.',
-        '3. Output ONLY the image prompt — no labels, no quotes, no preamble, no explanations.',
+        '2. Include ONLY the character(s) actually present in LATEST SCENE — if CHARACTER VISUAL ANCHOR mentions extra characters from a multi-person card cover who are not in the scene, omit those extra characters completely.',
+        '3. Keep under 95 words in a single dense paragraph.',
+        '4. Output ONLY the image prompt — no labels, no quotes, no preamble, no explanations.',
       ].join('\n'),
     },
     {
@@ -835,8 +836,8 @@ export async function generateSingleNanoGptImage({
   }
 
   const meta = modelMeta || { id: cleanModelId };
-  const trimmedPrompt = trimPromptToModelLimit(prompt, meta);
-  if (!trimmedPrompt) {
+  const rawPrompt = String(prompt || '').trim();
+  if (!rawPrompt) {
     throw new Error('Image prompt is empty.');
   }
 
@@ -866,6 +867,31 @@ export async function generateSingleNanoGptImage({
     cleanRef && cleanKey && ((useCardArtReference && supportsRef) || requiresRef),
   );
 
+  // Apply Pony / Illustrious quality headers & default negatives on Text-to-Image checkpoints
+  // so SDXL anime checkpoints lock onto high-aesthetic weights and obey the prompt.
+  const modelLabel = `${cleanModelId} ${meta.name || ''}`;
+  let decoratedPrompt = rawPrompt;
+  let effectiveNegative = String(negativePrompt || '').trim();
+  if (!wantsDirectRef) {
+    if (/\bpony\b/i.test(modelLabel)) {
+      if (!/\bscore_9\b/i.test(decoratedPrompt)) {
+        decoratedPrompt = `score_9, score_8_up, score_7_up, ${decoratedPrompt}`;
+      }
+      if (!effectiveNegative) {
+        effectiveNegative = 'score_4, score_5, score_6, lowres, bad anatomy, bad hands, extra digits';
+      }
+    } else if (/\b(?:illustrious|animagine|noob(?:ai)?|zuki\s+anime\s+ill|nova\s+anime\s+xl)\b/i.test(modelLabel)) {
+      if (!/\b(?:masterpiece|best quality)\b/i.test(decoratedPrompt)) {
+        decoratedPrompt = `masterpiece, best quality, very aesthetic, ${decoratedPrompt}`;
+      }
+      if (!effectiveNegative) {
+        effectiveNegative = 'lowres, worst quality, low quality, bad anatomy, bad hands, extra digits';
+      }
+    }
+  }
+
+  const trimmedPrompt = trimPromptToModelLimit(decoratedPrompt, meta);
+
   const startedAt = Date.now();
   let json = null;
 
@@ -878,8 +904,8 @@ export async function generateSingleNanoGptImage({
       size: resSpec.wireValue || `${resSpec.width}x${resSpec.height}`,
       n: 1,
     };
-    if (String(negativePrompt || '').trim()) {
-      directPayload.negative_prompt = String(negativePrompt).trim();
+    if (effectiveNegative) {
+      directPayload.negative_prompt = effectiveNegative;
     }
 
     const res = await fetchImpl(NANOGPT_DIRECT_IMAGES_URL, {
@@ -915,7 +941,7 @@ export async function generateSingleNanoGptImage({
     const sdPayload = {
       model: cleanModelId,
       prompt: trimmedPrompt,
-      negative_prompt: String(negativePrompt || '').trim(),
+      negative_prompt: effectiveNegative,
       num_steps: numSteps,
       scale: cfgScale,
       width: resSpec.width,
@@ -943,8 +969,8 @@ export async function generateSingleNanoGptImage({
         n: 1,
         response_format: 'b64_json',
       };
-      if (String(negativePrompt || '').trim()) {
-        openAiPayload.negative_prompt = String(negativePrompt).trim();
+      if (effectiveNegative) {
+        openAiPayload.negative_prompt = effectiveNegative;
       }
       res = await fetchImpl(NANOGPT_OPENAI_IMAGES_URL, {
         method: 'POST',
@@ -1027,6 +1053,7 @@ export async function runParallelImageArena({
   useCardArtReference = false,
   refImageUrl = '',
   cardVisualSheet = '',
+  promptAlreadyIncludesCardSheet = false,
   usageApiKey = '',
   context = null,
   targetChatId = null,
@@ -1076,6 +1103,7 @@ export async function runParallelImageArena({
     useCardArtReference: Boolean(useCardArtReference),
     refImageUrl: String(refImageUrl || ''),
     cardVisualSheet: String(cardVisualSheet || ''),
+    promptAlreadyIncludesCardSheet: Boolean(promptAlreadyIncludesCardSheet),
     targetChatId,
     targetMessageIndex,
     startedAt: Date.now(),
@@ -1118,6 +1146,7 @@ export async function runParallelImageArena({
       const slotPrompt =
         !willUseDirectRef &&
         runState.useCardArtReference &&
+        !runState.promptAlreadyIncludesCardSheet &&
         sheetSnippet &&
         !runState.prompt.toLowerCase().includes(sheetSnippet.slice(0, 28).toLowerCase())
           ? `${runState.prompt}. Visual reference: ${sheetSnippet}`

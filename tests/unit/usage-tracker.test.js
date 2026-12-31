@@ -47,7 +47,7 @@ function createMemoryStorage() {
 }
 
 test('SSE & non-streaming parsers extract usage including final choices:[] chunk before [DONE]', async () => {
-  assert.equal(EXTENSION_VERSION, '2.5.2');
+  assert.equal(EXTENSION_VERSION, '2.5.3');
 
   // 1. Direct usage-only chunk (`choices: []`)
   const usageOnlyDelta = extractDeltaFromChunk({
